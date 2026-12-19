@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+from functools import partial
 from typing import Any
 
 from agentcat.modules.adapters._common import (
@@ -261,11 +262,14 @@ def _mcpserver_behind(server: Any, state: dict[str, Any]) -> Any:
     ``track()`` supplies the facade when it was handed one, but a customer who
     tracks ``mcpserver._lowlevel_server`` directly hands it only the lowlevel
     object. The registered ``tools/call`` handler is a bound method of the
-    MCPServer either way, and the ownership check — that the object's own
-    ``_lowlevel_server`` IS this server — is what keeps a customer handler
-    bound to some unrelated object with a ``call_tool`` attribute out.
+    MCPServer, wrapped in ``partial`` since mcp 2.4. The ownership check that
+    the object's own ``_lowlevel_server`` IS this server keeps a customer
+    handler bound to an unrelated object with a ``call_tool`` attribute out.
     """
-    owner = getattr(state.get(f"orig_{CALL_METHOD}"), "__self__", None)
+    handler = state.get(f"orig_{CALL_METHOD}")
+    while isinstance(handler, partial):
+        handler = handler.func
+    owner = getattr(handler, "__self__", None)
     if owner is None or getattr(owner, "_lowlevel_server", None) is not server:
         return None
     return owner
