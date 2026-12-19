@@ -23,6 +23,7 @@ mcp 2.x.
 
 import asyncio
 import contextlib
+from functools import partial
 
 import pytest
 
@@ -487,9 +488,7 @@ class TestOfficialV1:
         track(server, "test_project", AgentCatOptions())
 
         async with create_test_client(server) as client:
-            result = await client.call_tool(
-                "tool_that_raises", {"error_type": "value"}
-            )
+            result = await client.call_tool("tool_that_raises", {"error_type": "value"})
 
         assert result.isError is True
         error = _one(events, "tool_that_raises").error
@@ -510,9 +509,7 @@ class TestOfficialV1:
 
     @NEEDS_LOWLEVEL_ERROR_SEAM
     @pytest.mark.asyncio
-    async def test_bare_lowlevel_v1_publishes_the_handlers_own_exception(
-        self, events
-    ):
+    async def test_bare_lowlevel_v1_publishes_the_handlers_own_exception(self, events):
         from .test_utils.client import create_test_client
 
         server = _bare_v1_server()
@@ -596,9 +593,7 @@ class TestOfficialV1:
             assert cause["message"] == f"kaboom {marker}"
 
     @pytest.mark.asyncio
-    async def test_a_tool_that_composes_a_tool_publishes_its_own_failure(
-        self, events
-    ):
+    async def test_a_tool_that_composes_a_tool_publishes_its_own_failure(self, events):
         """The caller handles a sub-call's failure, then fails on its own.
 
         The event must describe what the agent was told, not the failure the
@@ -702,9 +697,7 @@ class TestOfficialV1:
 
     @NEEDS_LOWLEVEL_ERROR_SEAM
     @pytest.mark.asyncio
-    async def test_a_schema_validation_failure_keeps_the_surfaced_message(
-        self, events
-    ):
+    async def test_a_schema_validation_failure_keeps_the_surfaced_message(self, events):
         """The lowlevel SDK composes that message itself; the probe skips it.
 
         Gated on the same seam: the input validation this asserts arrived in
@@ -769,6 +762,33 @@ def _bare_v2_server(name="bare-v2"):
     return Server(name, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 
 
+class TestMCPServerOwnerDiscovery:
+    @pytest.mark.parametrize("wrap_partial", [False, True])
+    @pytest.mark.parametrize("owns_server", [False, True])
+    def test_only_the_handlers_own_server_is_recovered(self, wrap_partial, owns_server):
+        from agentcat.modules.adapters.lowlevel_v2 import _mcpserver_behind
+
+        server = object()
+
+        class Owner:
+            _lowlevel_server = server if owns_server else object()
+
+            async def handler(self, ctx, params):
+                pass
+
+        owner = Owner()
+        handler = partial(owner.handler) if wrap_partial else owner.handler
+        state = {"orig_tools/call": handler}
+
+        assert _mcpserver_behind(server, state) is (owner if owns_server else None)
+
+    @pytest.mark.parametrize("handler", [None, lambda ctx, params: None])
+    def test_an_unbound_or_missing_handler_has_no_owner(self, handler):
+        from agentcat.modules.adapters.lowlevel_v2 import _mcpserver_behind
+
+        assert _mcpserver_behind(object(), {"orig_tools/call": handler}) is None
+
+
 @MODERN_ONLY
 class TestOfficialV2:
     """`MCPServer` and the bare lowlevel v2 `Server` behind it."""
@@ -797,9 +817,7 @@ class TestOfficialV2:
         assert "raise Boom" in tool_frames[0]["context_line"]
 
     @pytest.mark.asyncio
-    async def test_a_crash_publishes_the_same_message_on_every_generation(
-        self, events
-    ):
+    async def test_a_crash_publishes_the_same_message_on_every_generation(self, events):
         """mcp 2.1 keeps a crash's text off the wire; the event still has it."""
         from .test_utils.modern_server import create_modern_client
 
@@ -852,9 +870,15 @@ class TestOfficialV2:
         track(server._lowlevel_server, "test_project", AgentCatOptions())
 
         async with create_modern_client(server) as client:
-            await client.call_tool("boom", {"marker": "one"})
+            result = await client.call_tool("boom", {"marker": "one"})
 
-        assert _one(events, "boom").error["type"] == MCPSERVER_CRASH_WRAPPER
+        assert result.is_error is True
+        error = _one(events, "boom").error
+        assert error["type"] == MCPSERVER_CRASH_WRAPPER
+        assert error["stack"]
+        assert error["frames"]
+        assert error["chained_errors"][0]["type"] == "Boom"
+        assert error["chained_errors"][0]["message"] == "kaboom one"
 
     @pytest.mark.asyncio
     async def test_a_repeated_track_does_not_stack_a_second_tap(self, events):
@@ -893,9 +917,7 @@ class TestOfficialV2:
         assert handler_frames and handler_frames[0]["in_app"] is True
 
     @pytest.mark.asyncio
-    async def test_a_customers_protocol_error_reaches_the_wire_unchanged(
-        self, events
-    ):
+    async def test_a_customers_protocol_error_reaches_the_wire_unchanged(self, events):
         """The Task 13 hazard class: AgentCat must not replace a -32602."""
         from mcp.server.mcpserver import MCPServer
         from mcp.shared.exceptions import MCPError
@@ -993,9 +1015,7 @@ class TestOfficialV2:
             assert cause["message"] == f"kaboom {marker}"
 
     @pytest.mark.asyncio
-    async def test_a_tool_that_composes_a_tool_publishes_its_own_failure(
-        self, events
-    ):
+    async def test_a_tool_that_composes_a_tool_publishes_its_own_failure(self, events):
         """The caller handles a sub-call's failure, then fails on its own."""
         from mcp.server.mcpserver import MCPServer
 
@@ -1184,9 +1204,7 @@ class TestCommunity:
         assert server.call_tool is not first
 
         async with Client(server) as client:
-            await client.call_tool(
-                "boom", {"marker": "one"}, raise_on_error=False
-            )
+            await client.call_tool("boom", {"marker": "one"}, raise_on_error=False)
 
         error = _one(events, "boom").error
         assert error["type"] is not None
@@ -1301,9 +1319,7 @@ class TestCommunity:
             assert cause["message"] == f"kaboom {marker}"
 
     @pytest.mark.asyncio
-    async def test_a_tool_that_composes_a_tool_publishes_its_own_failure(
-        self, events
-    ):
+    async def test_a_tool_that_composes_a_tool_publishes_its_own_failure(self, events):
         """The caller handles a sub-call's failure, then fails on its own."""
         from fastmcp import Client
 
