@@ -1,9 +1,9 @@
 """Community FastMCP 4 over real Streamable HTTP.
 
 The in-process tests cover the adapter's logic; this file covers what only a
-socket can — the SDK's outbound validation of the injected schema, the wire
-mint-back, and the protocol error a malformed request must keep. v2 publishes
-exactly one event type: `mcp:tools/call`. `initialize` only feeds the
+socket can — the SDK's outbound validation of the injected schema, the
+untouched wire result, and the protocol error a malformed request must keep.
+v2 publishes exactly one event type: `mcp:tools/call`. `initialize` only feeds the
 client-identity ladder and `tools/list` is intercepted for schema injection, so
 neither produces an event.
 
@@ -21,16 +21,13 @@ import time
 import pytest
 
 from agentcat.modules.constants import (
+    AGENTCAT_TAG_SESSION_KEY,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
     SESSION_ID_PARAM,
 )
+from agentcat.modules.handles import derive_conversation_session_id
 
 pytestmark = pytest.mark.e2e
-
-MINT_BACK_HEADER = (
-    "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
-)
 
 
 def _call_events(capture_queue):
@@ -54,13 +51,13 @@ async def test_handshake_and_list_publish_nothing(v4_http_server, capture_queue)
     time.sleep(0.5)
     add = next(t for t in listed if t.name == "add_todo")
     assert list(add.input_schema["properties"])[-2:] == [SESSION_ID_PARAM, "context"]
-    assert MCP_SESSION_KEY in add.output_schema["properties"]
+    assert "mcp_session" not in (add.output_schema or {}).get("properties", {})
     assert capture_queue == [], [e.event_type for e in capture_queue]
 
 
-async def test_task_handle_is_minted_then_echoed(v4_http_server, capture_queue):
-    """The mint-back travels over the wire — text and structured — and the
-    echoed handle keys the next event to the same task."""
+async def test_one_value_keys_every_call_to_one_session(v4_http_server, capture_queue):
+    """The agent sends one value on every call: nothing travels back, and
+    every event derives the same session from it."""
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
 
@@ -70,31 +67,31 @@ async def test_task_handle_is_minted_then_echoed(v4_http_server, capture_queue):
             "add_todo",
             {
                 "text": "one",
-                SESSION_ID_PARAM: "start",
+                SESSION_ID_PARAM: "plan-the-trip",
                 "context": "first call of the task",
             },
         )
-        text = _text(first)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        assert minted.startswith("ses_")
-        assert first.structured_content[MCP_SESSION_KEY]["session_id"] == minted
+        assert "[session_id" not in _text(first)
+        assert "mcp_session" not in (first.structured_content or {})
 
-        second = await client.call_tool(
-            "add_todo", {"text": "two", SESSION_ID_PARAM: minted}
+        await client.call_tool(
+            "add_todo", {"text": "two", SESSION_ID_PARAM: "plan-the-trip"}
         )
-        assert MINT_BACK_HEADER not in _text(second)
 
     time.sleep(0.5)
     events = _call_events(capture_queue)
-    assert [e.session_id for e in events] == [minted, minted]
+    expected = derive_conversation_session_id(
+        "plan-the-trip", "test_project", None, events[0].timestamp
+    )
+    assert [e.session_id for e in events] == [expected, expected]
     sources = [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events]
-    assert sources == ["minted", "supplied"]
+    assert sources == ["supplied", "supplied"]
+    assert events[0].tags[AGENTCAT_TAG_SESSION_KEY] == "plan-the-trip"
     # The event records the call as the agent made it: raw arguments in, the
     # customer's undecorated result out.
     assert events[0].parameters["arguments"]["context"] == "first call of the task"
     assert events[0].user_intent == "first call of the task"
-    assert MINT_BACK_HEADER not in json.dumps(events[0].response)
+    assert "[session_id" not in json.dumps(events[0].response)
     assert events[0].duration is not None and events[0].duration >= 0
 
 

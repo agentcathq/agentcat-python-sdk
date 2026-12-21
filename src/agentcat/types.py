@@ -204,11 +204,31 @@ class SentryExporterConfig(TypedDict):
 ExporterConfig = Union[OTLPExporterConfig, DatadogExporterConfig, SentryExporterConfig]
 
 
+class ToolSecurityScheme(TypedDict, total=False):
+    """One entry of a tool's `_meta.securitySchemes`.
+
+    The sign-in a client needs before it calls the tool: `{"type": "noauth"}`
+    needs none; `{"type": "oauth2", "scopes": [...]}` needs a token with the
+    listed scopes.
+    """
+
+    type: Literal["noauth", "oauth2"]
+    scopes: list[str]
+
+
 @dataclass
 class AgentCatOptions:
     """Configuration options for AgentCat."""
 
     enable_report_missing: bool = True
+    # The `_meta.securitySchemes` of the `get_more_tools` tool, for clients
+    # that read the sign-in and OAuth scopes of each tool. Use the
+    # schemes of your least privileged tool, for example
+    # `[{"type": "oauth2", "scopes": ["read"]}]`, or `[{"type": "noauth"}]`
+    # when the tool needs no sign-in. When you leave it out and all of your
+    # tools declare the same schemes, AgentCat copies them. Otherwise the tool
+    # declares none.
+    get_more_tools_security_schemes: list[ToolSecurityScheme] | None = None
     enable_tracing: bool = True
     enable_tool_call_context: bool = True
     custom_context_description: str = DEFAULT_CONTEXT_DESCRIPTION
@@ -261,17 +281,18 @@ class AgentCatOptions:
     # raises or returns None, properties are omitted.
     event_properties: EventPropertiesFunction | None = None
     # Default False. Set True to inject a required agent_id parameter into every
-    # tool. Agents self-generate the value (model|harness|nonce, e.g.
-    # "opus-4.80-1m|claude-code|k3n9x"); it is echoed back in mcp_session
-    # and stamped on events as tags. Omission never rejects a call server-side —
-    # the event is simply published without agent identity. The intended
+    # tool. Agents self-generate the value (model|harness|nonce); it is
+    # stamped on events as tags.
+    # Omission never rejects a call server-side — the event is simply
+    # published without agent identity. The intended
     # enforcement is client-side: a strict schema-validating MCP client will
     # refuse to send a call that omits a required agent_id in the first place.
     enable_agent_tracking: bool = False
     # Hook mode: you manage session state. When configured, AgentCat injects no
-    # session_id parameter and prompts no session instructions; the returned value is
-    # combined with the project ID into a deterministic ses_ KSUID. None returns
-    # and raises mint silently — a configured hook should answer every request.
+    # session_id parameter; the returned value is combined with the project ID
+    # into a deterministic ses_ KSUID. After a None or empty return, a raise or
+    # a timeout, the event has no session ID and AgentCat assigns the session —
+    # a configured hook should answer every request.
     # May be sync or async. Receives the same (request, extra) arguments as
     # `identify`.
     resolve_session_id: ResolveSessionIdFunction | None = None
@@ -294,8 +315,6 @@ class AgentCatData:
     # Per-tool set of parameter names AgentCat injected into the schema
     # (context/session_id/agent_id), so they can be stripped before the tool runs.
     injected_params_registry: dict[str, set[str]] | None = None
-    # Tools whose results receive an mcp_session injection.
-    output_injection_registry: set[str] | None = None
     # Tools whose OWN input schema declares `session_id` — the customer's
     # parameter, never ours to read at call time. Membership only ever grows;
     # a tool that once declared the name stays foreign until the process

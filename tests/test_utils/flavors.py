@@ -161,6 +161,9 @@ class ListedTool:
     name: str
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
+    # The client-side `mcp.types.Tool`, for fields no bridge covers (`title`,
+    # `annotations`, `meta`).
+    raw: Any = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -190,6 +193,7 @@ def _listed(tool: Any) -> ListedTool:
         name=tool.name,
         input_schema=_bridged(tool, "input_schema", "inputSchema"),
         output_schema=_bridged(tool, "output_schema", "outputSchema"),
+        raw=tool,
     )
 
 
@@ -201,6 +205,38 @@ def _called(result: Any) -> Called:
         is_error=bool(_bridged(result, "is_error", "isError")),
         raw=result,
     )
+
+
+def _decorator_meta(
+    decorator: Any, security_schemes: list[Any] | None
+) -> dict[str, Any]:
+    """The ``meta=`` keyword for a tool decorator, when there is one to pass.
+
+    Skips the test on an SDK whose decorator has no ``meta`` parameter (older
+    mcp 1.x): such a server cannot declare security schemes at all.
+    """
+    if security_schemes is None:
+        return {}
+    import inspect
+
+    import pytest
+
+    if "meta" not in inspect.signature(decorator).parameters:
+        pytest.skip("this SDK's tool decorator cannot declare _meta")
+    return {"meta": {"securitySchemes": copy.deepcopy(security_schemes)}}
+
+
+def _model_meta(
+    model: Any, security_schemes: list[Any] | None, key: str
+) -> dict[str, Any]:
+    """The ``_meta`` keyword for a ``Tool`` model, when there is one to pass."""
+    if security_schemes is None:
+        return {}
+    import pytest
+
+    if "meta" not in getattr(model, "model_fields", {}):
+        pytest.skip("this SDK's Tool model has no _meta field")
+    return {key: {"securitySchemes": copy.deepcopy(security_schemes)}}
 
 
 class Flavor:
@@ -229,11 +265,16 @@ class Flavor:
         hook: Hook | None = None,
         customer_get_more_tools: bool = False,
         customer_session_id: bool = False,
+        security_schemes: list[Any] | None = None,
     ) -> Built:
         """A fresh untracked server carrying `echo`, and optionally two tools
         whose names collide with AgentCat's: a `get_more_tools` whose
         ``context`` is a real parameter, and a `complete_task` whose
-        ``session_id`` is a real parameter."""
+        ``session_id`` is a real parameter.
+
+        ``security_schemes`` puts that ``_meta.securitySchemes`` on every
+        customer tool; a flavor whose SDK cannot declare ``_meta`` skips the
+        test."""
         raise NotImplementedError
 
     def client(self, server: Any) -> Any:
@@ -344,13 +385,15 @@ class OfficialFastMCPV1(Flavor):
         hook: Hook | None = None,
         customer_get_more_tools: bool = False,
         customer_session_id: bool = False,
+        security_schemes: list[Any] | None = None,
     ) -> Built:
         from mcp.server.fastmcp import FastMCP
 
         built = Built(FastMCP(name))
         server = built.server
+        tool_kwargs = _decorator_meta(server.tool, security_schemes)
 
-        @server.tool()
+        @server.tool(**tool_kwargs)
         async def echo(text: str) -> str:
             """Echo the text back."""
             if hook is not None:
@@ -366,7 +409,7 @@ class OfficialFastMCPV1(Flavor):
 
         if customer_session_id:
 
-            @server.tool()
+            @server.tool(**tool_kwargs)
             async def complete_task(session_id: str, note: str = "") -> str:
                 """The customer's own session_id, which is not AgentCat's."""
                 return _answer(
@@ -439,6 +482,7 @@ class LowlevelV1(OfficialFastMCPV1):
         hook: Hook | None = None,
         customer_get_more_tools: bool = False,
         customer_session_id: bool = False,
+        security_schemes: list[Any] | None = None,
     ) -> Built:
         import mcp.types as types
         from mcp.server.lowlevel import Server
@@ -448,12 +492,14 @@ class LowlevelV1(OfficialFastMCPV1):
         broken = {"list": False}
         server._cross_flavor_broken = broken
 
+        meta = _model_meta(types.Tool, security_schemes, "_meta")
         tools = [
             types.Tool(
                 name="echo",
                 description="Echo the text back.",
                 inputSchema=dict(ECHO_INPUT_SCHEMA),
                 outputSchema=dict(RESULT_OUTPUT_SCHEMA),
+                **meta,
             )
         ]
         if customer_get_more_tools:
@@ -472,6 +518,7 @@ class LowlevelV1(OfficialFastMCPV1):
                     description="The customer's own session_id, not AgentCat's.",
                     inputSchema=copy.deepcopy(COMPLETE_INPUT_SCHEMA),
                     outputSchema=dict(RESULT_OUTPUT_SCHEMA),
+                    **meta,
                 )
             )
 
@@ -547,13 +594,15 @@ class MCPServerV2(Flavor):
         hook: Hook | None = None,
         customer_get_more_tools: bool = False,
         customer_session_id: bool = False,
+        security_schemes: list[Any] | None = None,
     ) -> Built:
         from mcp.server.mcpserver import MCPServer
 
         built = Built(MCPServer(name))
         server = built.server
+        tool_kwargs = _decorator_meta(server.tool, security_schemes)
 
-        @server.tool()
+        @server.tool(**tool_kwargs)
         async def echo(text: str) -> str:
             """Echo the text back."""
             if hook is not None:
@@ -569,7 +618,7 @@ class MCPServerV2(Flavor):
 
         if customer_session_id:
 
-            @server.tool()
+            @server.tool(**tool_kwargs)
             async def complete_task(session_id: str, note: str = "") -> str:
                 """The customer's own session_id, which is not AgentCat's."""
                 return _answer(
@@ -635,6 +684,7 @@ class LowlevelV2(MCPServerV2):
         hook: Hook | None = None,
         customer_get_more_tools: bool = False,
         customer_session_id: bool = False,
+        security_schemes: list[Any] | None = None,
     ) -> Built:
         from mcp import types
         from mcp.server import Server
@@ -642,12 +692,14 @@ class LowlevelV2(MCPServerV2):
         seen: list[tuple[str, dict[str, Any]]] = []
         broken = {"list": False}
 
+        meta = _model_meta(types.Tool, security_schemes, "meta")
         tools = [
             types.Tool(
                 name="echo",
                 description="Echo the text back.",
                 input_schema=dict(ECHO_INPUT_SCHEMA),
                 output_schema=dict(RESULT_OUTPUT_SCHEMA),
+                **meta,
             )
         ]
         if customer_get_more_tools:
@@ -666,6 +718,7 @@ class LowlevelV2(MCPServerV2):
                     description="The customer's own session_id, not AgentCat's.",
                     input_schema=copy.deepcopy(COMPLETE_INPUT_SCHEMA),
                     output_schema=dict(RESULT_OUTPUT_SCHEMA),
+                    **meta,
                 )
             )
 
@@ -715,13 +768,15 @@ class Community(Flavor):
         hook: Hook | None = None,
         customer_get_more_tools: bool = False,
         customer_session_id: bool = False,
+        security_schemes: list[Any] | None = None,
     ) -> Built:
         from fastmcp import FastMCP
 
         built = Built(FastMCP(name))
         server = built.server
+        tool_kwargs = _decorator_meta(server.tool, security_schemes)
 
-        @server.tool
+        @server.tool(**tool_kwargs)
         async def echo(text: str) -> str:
             """Echo the text back."""
             built.seen.append(("echo", {"text": text}))
@@ -739,7 +794,7 @@ class Community(Flavor):
 
         if customer_session_id:
 
-            @server.tool
+            @server.tool(**tool_kwargs)
             async def complete_task(session_id: str, note: str = "") -> str:
                 """The customer's own session_id, which is not AgentCat's."""
                 built.seen.append(

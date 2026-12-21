@@ -397,8 +397,9 @@ class TestExtraOnPublishedEvents:
         event = tool_events[0]
         extra = (event.parameters or {}).get("extra") or {}
         assert extra.get("sessionId") == "transport-sess-xyz"
-        assert event.session_id != "transport-sess-xyz"
-        assert event.session_id.startswith("ses_")
+        # The transport session is never AgentCat's session: no value was
+        # sent, so the event carries none and the backend assigns it.
+        assert event.session_id is None
 
     @pytest.mark.asyncio
     async def test_tools_list_publishes_no_event(self, monkeypatch):

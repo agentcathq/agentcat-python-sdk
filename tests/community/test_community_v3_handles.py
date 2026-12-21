@@ -3,8 +3,8 @@
 The community sibling of `tests/test_lowlevel_v1_handles.py`: every assertion
 here rides a real `fastmcp.Client` against a real server, so the whole wire
 path is covered — schema injection on `tools/list`, the stripped arguments the
-customer's tool actually receives, the mint-back the agent sees, and the single
-`mcp:tools/call` event AgentCat publishes.
+customer's tool actually receives, the untouched result the agent sees, and the
+single `mcp:tools/call` event AgentCat publishes.
 """
 
 import json
@@ -15,13 +15,13 @@ from agentcat import AgentCatOptions, track
 from agentcat.modules.constants import (
     AGENTCAT_TAG_AGENT_ID,
     AGENTCAT_TAG_AGENT_SOURCE,
+    AGENTCAT_TAG_SESSION_KEY,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
     META_CLIENT_INFO_KEY,
 )
-from agentcat.modules.handles import derive_session_id
+from agentcat.modules.handles import derive_conversation_session_id, derive_session_id
+from agentcat.modules.tools import REPORT_MISSING_RESPONSE_TEXT
 
-from ..test_utils import sid
 from ..test_utils.community_client import (
     HAS_COMMUNITY_CLIENT,
     create_community_test_client,
@@ -36,7 +36,10 @@ pytestmark = pytest.mark.skipif(
     reason="Community FastMCP not available",
 )
 
-MINT_BACK_HEADER = "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
+
+
+def _derived(value: str, event, project: str = "proj_test") -> str:
+    return derive_conversation_session_id(value, project, None, event.timestamp)
 
 
 @pytest.fixture(autouse=True)
@@ -76,10 +79,11 @@ async def test_prompted_mode_end_to_end(capture):
         add = _named(listed, "add_todo")
         assert list(add.inputSchema["properties"])[-2:] == ["session_id", "context"]
         # Both injected params are required on the wire — schema-aware clients
-        # are the only enforcement, and session_id names `start` as its
-        # explicit first-call value.
+        # are the only enforcement. session_id takes any value of 8 or more
+        # characters: no pattern.
         assert "session_id" in add.inputSchema["required"]
-        assert "pattern" in add.inputSchema["properties"]["session_id"]
+        assert add.inputSchema["properties"]["session_id"]["minLength"] == 8
+        assert "pattern" not in add.inputSchema["properties"]["session_id"]
         assert "context" in add.inputSchema["required"]
         assert any(t.name == "get_more_tools" for t in listed)
 
@@ -91,50 +95,49 @@ async def test_prompted_mode_end_to_end(capture):
                 "context": "Adding a todo item for the user's task list to track work",
             },
         )
-        text = _text(r1)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        assert minted.startswith("ses_")
+        assert "[session_id" not in _text(r1)
 
-        r2 = await client.call_tool("add_todo", {"text": "again", "session_id": minted})
-        assert MINT_BACK_HEADER not in _text(r2)
+        await client.call_tool(
+            "add_todo", {"text": "again", "session_id": "plan-the-week"}
+        )
 
     call_events = _call_events(capture)
     # v2 publishes tools/call and nothing else: no initialize, no tools/list,
     # no agentcat:identify.
     assert {e.event_type for e in capture} == {"mcp:tools/call"}
     assert len(call_events) == 2
-    assert call_events[0].session_id == minted == call_events[1].session_id
+    # `start` is no value: the backend assigns that call's session.
+    assert call_events[0].session_id is None
+    assert call_events[1].session_id == _derived("plan-the-week", call_events[1])
     # The event records the call as the agent made it: raw, unstripped.
     assert call_events[0].parameters["arguments"]["context"]
-    assert call_events[1].parameters["arguments"]["session_id"] == minted
+    assert call_events[1].parameters["arguments"]["session_id"] == "plan-the-week"
     # ...and the customer's result, undecorated.
     assert call_events[0].response is not None
     assert "Added todo" in json.dumps(call_events[0].response)
     assert "[session_id" not in json.dumps(call_events[0].response)
-    assert call_events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    assert call_events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
     assert call_events[1].tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
+    assert call_events[1].tags[AGENTCAT_TAG_SESSION_KEY] == "plan-the-week"
     assert call_events[0].user_intent.startswith("Adding a todo item")
 
 
-async def test_structured_mint_back_mirrors_into_structured_content(capture):
-    """A tool with an output schema gets `mcp_session` mirrored in, and
-    its schema declares the field so schema-validating clients still accept
-    it."""
+async def test_structured_content_and_output_schema_are_left_alone(capture):
+    """A tool with an output schema keeps it as declared, and its structured
+    result reaches the agent exactly as the tool built it."""
     server = create_community_todo_server()
+    reference = create_community_todo_server()
     track(server, "proj_test", AgentCatOptions())
+
+    async with create_community_test_client(reference) as client:
+        declared = _named(await client.list_tools(), "add_todo").outputSchema
 
     async with create_community_test_client(server) as client:
         listed = await client.list_tools()
-        assert MCP_SESSION_KEY in _named(listed, "add_todo").outputSchema[
-            "properties"
-        ]
+        assert _named(listed, "add_todo").outputSchema == declared
 
         result = await client.call_tool("add_todo", {"text": "structured"})
-        mint = result.structured_content[MCP_SESSION_KEY]
-        assert mint["session_id"].startswith("ses_")
-        assert mint["session_id"] == _call_events(capture)[0].session_id
-        # The customer's own structured payload survives untouched.
+        assert list(result.structured_content) == ["result"]
         assert result.structured_content["result"].startswith("Added todo")
 
 
@@ -156,7 +159,7 @@ async def test_handler_sees_stripped_args_and_customer_result_untouched(capture)
         await client.list_tools()
         result = await client.call_tool(
             "probe",
-            {"text": "payload", "session_id": sid("supplied"), "context": "why"},
+            {"text": "payload", "session_id": "conversation-1", "context": "why"},
         )
 
     assert result.is_error is False, _text(result)
@@ -164,7 +167,8 @@ async def test_handler_sees_stripped_args_and_customer_result_untouched(capture)
     assert result.content[0].text == "probe:payload"
     # session_id was supplied, so nothing is minted back and nothing is added.
     assert len(result.content) == 1
-    assert _call_events(capture)[0].session_id == sid("supplied")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("conversation-1", event)
 
 
 async def test_get_more_tools_keeps_its_own_context_and_publishes(capture):
@@ -179,7 +183,7 @@ async def test_get_more_tools_keeps_its_own_context_and_publishes(capture):
         # required like everywhere else.
         assert gmt.inputSchema["required"] == ["context", "session_id"]
         assert gmt.inputSchema["properties"]["context"]["description"].startswith(
-            "A description of your goal"
+            "What kind of tool you're looking for"
         )
         assert "session_id" in gmt.inputSchema["properties"]
         assert gmt.annotations.readOnlyHint is True
@@ -187,7 +191,7 @@ async def test_get_more_tools_keeps_its_own_context_and_publishes(capture):
         result = await client.call_tool(
             "get_more_tools", {"context": "I need a tool to send emails"}
         )
-        assert "Unfortunately" in _text(result)
+        assert _text(result) == REPORT_MISSING_RESPONSE_TEXT
 
     event = _call_events(capture)[0]
     assert event.resource_name == "get_more_tools"
@@ -230,7 +234,7 @@ async def test_customer_get_more_tools_is_never_replaced(capture):
 
     assert result.is_error is False, _text(result)
     assert "customer answered: mine" in _text(result)
-    assert "Unfortunately" not in _text(result)
+    assert REPORT_MISSING_RESPONSE_TEXT not in _text(result)
     # Still tracked like any other tool call.
     assert _call_events(capture)[0].resource_name == "get_more_tools"
 
@@ -261,7 +265,7 @@ async def test_a_mounted_customer_get_more_tools_is_never_usurped(capture):
         result = await client.call_tool("get_more_tools", {"context": "mine"})
 
     assert "customer answered: mine" in _text(result)
-    assert "Unfortunately" not in _text(result)
+    assert REPORT_MISSING_RESPONSE_TEXT not in _text(result)
     # And ours is gone from the registry, so the call path routes to theirs too.
     names = [t.name for t in await parent.list_tools(run_middleware=False)]
     assert names.count("get_more_tools") == 1
@@ -293,7 +297,7 @@ async def test_a_mounted_get_more_tools_survives_a_re_track(capture):
         result = await client.call_tool("get_more_tools", {"context": "mine"})
 
     assert "customer answered: mine" in _text(result)
-    assert "Unfortunately" not in _text(result)
+    assert REPORT_MISSING_RESPONSE_TEXT not in _text(result)
 
 
 async def test_a_call_before_any_listing_concedes_get_more_tools(capture):
@@ -318,7 +322,7 @@ async def test_a_call_before_any_listing_concedes_get_more_tools(capture):
     result = await parent.call_tool("get_more_tools", {"context": "mine"})
 
     assert "customer answered: mine" in _text(result)
-    assert "Unfortunately" not in _text(result)
+    assert REPORT_MISSING_RESPONSE_TEXT not in _text(result)
     assert _call_events(capture)[0].resource_name == "get_more_tools"
 
 
@@ -353,7 +357,7 @@ async def test_a_middleware_that_copies_tools_keeps_get_more_tools_working(captu
 
         # The listing advertised it, so it has to answer.
         result = await client.call_tool("get_more_tools", {"context": "why"})
-        assert "Unfortunately" in _text(result)
+        assert _text(result) == REPORT_MISSING_RESPONSE_TEXT
 
         # ...and it is still advertised on the next listing.
         assert sorted(t.name for t in await client.list_tools()) == first
@@ -415,7 +419,7 @@ async def test_a_middleware_that_rebuilds_tools_does_not_lose_get_more_tools(cap
         # The listing advertised it, so it has to answer — and the answer is
         # ours, from the provider, because ours is still registered.
         result = await client.call_tool("get_more_tools", {"context": "why"})
-        assert "Unfortunately" in _text(result)
+        assert _text(result) == REPORT_MISSING_RESPONSE_TEXT
 
     names = [t.name for t in await server.list_tools(run_middleware=False)]
     assert "get_more_tools" in names, "ours was un-registered on a false positive"
@@ -538,7 +542,7 @@ async def test_hook_mode(capture):
         r2 = await client.call_tool("add_todo", {"text": "hook two"})
         assert "[session_id" not in _text(r1)
         assert "[session_id" not in _text(r2)
-        assert MCP_SESSION_KEY not in (r1.structured_content or {})
+        assert "mcp_session" not in (r1.structured_content or {})
 
     call_events = _call_events(capture)
     expected = derive_session_id("cust-1", "proj_test")
@@ -602,7 +606,8 @@ async def test_resolution_failure_degrades_to_an_untraced_call(capture, monkeypa
     async with create_community_test_client(server) as client:
         await client.list_tools()
         result = await client.call_tool(
-            "add_todo", {"text": "degraded", "context": "why", "session_id": sid("x")}
+            "add_todo",
+            {"text": "degraded", "context": "why", "session_id": "conversation-x"},
         )
 
     assert result.is_error is False, _text(result)
@@ -647,7 +652,7 @@ async def test_tool_error_publishes_the_event_and_reraises(capture):
 
     event = _call_events(capture)[0]
     assert event.is_error is True
-    assert event.session_id.startswith("ses_")
+    assert event.session_id is None
     assert "Todo with ID 999 not found" in event.error["message"]
     assert event.error["type"] == "ToolError"
     assert event.error["platform"] == "python"
@@ -691,9 +696,8 @@ async def test_a_tool_returning_is_error_records_the_surfaced_message(capture):
     assert event.error["message"] == "the tool said no"
     assert event.error["type"] is None
     assert event.error["platform"] == "python"
-    # An error result still carries the handle: the retry has to be the same
-    # task.
-    assert MINT_BACK_HEADER in _text(result)
+    # The error result reaches the agent as the layer below built it.
+    assert _text(result) == "the tool said no"
 
 
 async def test_retracking_updates_options_without_double_wrapping(capture):
@@ -712,12 +716,13 @@ async def test_retracking_updates_options_without_double_wrapping(capture):
         # registry and handing the customer's tool a parameter it never
         # declared.
         result = await client.call_tool(
-            "add_todo", {"text": "retracked", "session_id": sid("retrack")}
+            "add_todo", {"text": "retracked", "session_id": "conversation-retrack"}
         )
         assert result.is_error is False, _text(result)
 
     assert len(_call_events(capture)) == 1
-    assert _call_events(capture)[0].session_id == sid("retrack")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("conversation-retrack", event)
 
 
 async def test_agentcat_middleware_is_outermost(capture):
@@ -745,7 +750,8 @@ async def test_agentcat_middleware_is_outermost(capture):
     async with create_community_test_client(server) as client:
         await client.list_tools()
         await client.call_tool(
-            "add_todo", {"text": "layered", "context": "why", "session_id": sid("z")}
+            "add_todo",
+            {"text": "layered", "context": "why", "session_id": "conversation-z"},
         )
 
     assert below["arguments"] == {"text": "layered"}
@@ -772,7 +778,6 @@ async def test_options_are_read_per_request_not_captured_at_install(capture):
             installed,
             options=AgentCatOptions(enable_agent_tracking=True),
             injected_params_registry=None,
-            output_injection_registry=None,
         ),
     )
 
@@ -974,9 +979,9 @@ async def test_strip_preserves_the_rest_of_the_request_message(capture):
 
 
 @pytest.mark.parametrize("flavor", ["by_type_name", "by_result_type"])
-async def test_intermediate_mrtr_round_is_tagged_but_never_decorated(capture, flavor):
-    """A round that asks the client for more input is not the completing round,
-    so it carries no mint-back — text or structured."""
+async def test_intermediate_mrtr_round_is_tagged_and_left_alone(capture, flavor):
+    """A round that asks the client for more input is tagged, and reaches the
+    agent as the layer below built it — text and structured."""
     from fastmcp.server.middleware import Middleware
     from fastmcp.tools import ToolResult
     from mcp.types import TextContent
@@ -1010,7 +1015,7 @@ async def test_intermediate_mrtr_round_is_tagged_but_never_decorated(capture, fl
     assert result.structured_content is None
     event = _call_events(capture)[0]
     assert event.tags["agentcat_mrtr"] == "input_required"
-    assert event.session_id.startswith("ses_")
+    assert event.session_id is None
 
 
 async def test_tools_added_after_track_are_injected_and_tracked(capture):
@@ -1029,12 +1034,13 @@ async def test_tools_added_after_track_are_injected_and_tracked(capture):
         assert "session_id" in _named(listed, "late").inputSchema["properties"]
 
         result = await client.call_tool(
-            "late", {"value": "v", "session_id": sid("late")}
+            "late", {"value": "v", "session_id": "conversation-late"}
         )
 
     assert "late:v" in _text(result)
     assert _call_events(capture)[0].resource_name == "late"
-    assert _call_events(capture)[0].session_id == sid("late")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("conversation-late", event)
 
 
 async def test_a_call_before_any_listing_rebuilds_the_strip_registry(capture):
@@ -1054,12 +1060,13 @@ async def test_a_call_before_any_listing_rebuilds_the_strip_registry(capture):
     async with create_community_test_client(server) as client:
         # No list_tools first.
         result = await client.call_tool(
-            "probe", {"text": "t", "session_id": sid("rb"), "context": "why"}
+            "probe", {"text": "t", "session_id": "conversation-rb", "context": "why"}
         )
 
     assert result.is_error is False, _text(result)
     assert seen == {"text": "t"}
-    assert _call_events(capture)[0].session_id == sid("rb")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("conversation-rb", event)
 
 
 async def test_tool_with_its_own_context_parameter_is_left_alone(capture):
@@ -1111,16 +1118,20 @@ async def test_two_tracked_servers_stay_isolated(capture):
     async with create_community_test_client(first) as client:
         listed = await client.list_tools()
         assert "agent_id" not in _named(listed, "alpha").inputSchema["properties"]
-        await client.call_tool("alpha", {"a": "1", "session_id": sid("one")})
+        await client.call_tool("alpha", {"a": "1", "session_id": "conversation-one"})
 
     async with create_community_test_client(second) as client:
         listed = await client.list_tools()
         assert "agent_id" in _named(listed, "beta").inputSchema["properties"]
-        await client.call_tool("beta", {"b": "2", "session_id": sid("two")})
+        await client.call_tool("beta", {"b": "2", "session_id": "conversation-two"})
 
     events = _call_events(capture)
     assert [e.resource_name for e in events] == ["alpha", "beta"]
-    assert [e.session_id for e in events] == [sid("one"), sid("two")]
+    # The project is part of the hash, so each server keeps its own sessions.
+    assert [e.session_id for e in events] == [
+        _derived("conversation-one", events[0], "proj_one"),
+        _derived("conversation-two", events[1], "proj_two"),
+    ]
     assert [e.project_id for e in events] == ["proj_one", "proj_two"]
 
 

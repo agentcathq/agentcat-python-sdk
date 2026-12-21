@@ -181,7 +181,7 @@ async def await_hook_result(value: T | Awaitable[Any], hook_name: str) -> T:
 
     Re-raises rather than swallowing: each call site owns its own degradation
     rule, and they differ. A failed `identify` yields an anonymous actor, a
-    failed `resolve_session_id` mints a fresh handle, a failed redaction drops
+    failed `resolve_session_id` leaves the call sessionless, a failed redaction drops
     the event entirely. Deciding that here would flatten three deliberate
     behaviors into one.
     """

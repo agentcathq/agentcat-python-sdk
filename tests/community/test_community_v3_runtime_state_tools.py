@@ -18,8 +18,8 @@ import pytest
 from agentcat import AgentCatOptions, track
 from agentcat.modules.adapters import community
 from agentcat.modules.constants import CONTEXT_PARAM, SESSION_ID_PARAM
+from agentcat.modules.handles import derive_conversation_session_id
 
-from ..test_utils import sid
 from ..test_utils.community_client import create_community_test_client
 from ..test_utils.community_openapi_server import (
     HAS_FASTMCP_V3,
@@ -105,10 +105,14 @@ async def test_call_round_trips_through_a_runtime_state_tool(
         if tool_name not in listed:  # pragma: no cover - naming differs by version
             pytest.skip(f"{tool_name} not exposed by this FastMCP: {sorted(listed)}")
         result = await client.call_tool(
-            tool_name, {**arguments, SESSION_ID_PARAM: sid("runtime"), "context": "why"}
+            tool_name, {**arguments, SESSION_ID_PARAM: "runtime-call", "context": "why"}
         )
 
     assert result.is_error is False
     assert "hi" in "".join(c.text for c in result.content if hasattr(c, "text"))
     events = [e for e in capture if e.event_type == "mcp:tools/call"]
-    assert [e.session_id for e in events] == [sid("runtime")]
+    assert [e.session_id for e in events] == [
+        derive_conversation_session_id(
+            "runtime-call", "test_project", None, events[0].timestamp
+        )
+    ]

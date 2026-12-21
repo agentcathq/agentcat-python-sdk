@@ -19,10 +19,9 @@ from agentcat.modules.constants import (
     AGENTCAT_TAG_PROTOCOL_VERSION,
     AGENTCAT_TAG_SESSION_SOURCE,
 )
+from agentcat.modules.handles import derive_conversation_session_id
 
 pytestmark = pytest.mark.e2e
-
-MINT_BACK_HEADER = "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
 
 
 def _call_events(capture_queue):
@@ -34,70 +33,64 @@ def _text(result) -> str:
 
 
 @pytest.mark.asyncio
-async def test_minted_session_id_is_echoed_across_http_calls(
+async def test_one_value_keys_both_http_calls_to_one_session(
     modern_http_server, capture_queue
 ):
-    """First call mints and hands the handle back; the agent echoes it on the
-    next call and both events land on the same task."""
+    """The agent sends the same value on each call; nothing travels back, and
+    both events land on the session derived from it."""
     url, _ = modern_http_server
     async with Client(url) as client:
-        first = await client.call_tool(
-            "add_todo",
-            {
-                "text": "one",
-                "session_id": "start",
-                "context": "first call of the task",
-            },
-        )
-        text = _text(first)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        assert minted.startswith("ses_")
-
-        second = await client.call_tool(
-            "add_todo", {"text": "two", "session_id": minted}
-        )
-        # Already supplied: nothing is minted back a second time.
-        assert MINT_BACK_HEADER not in _text(second)
+        for text in ("one", "two"):
+            result = await client.call_tool(
+                "add_todo",
+                {
+                    "text": text,
+                    "session_id": "fix-login-bug",
+                    "context": "a call of the task",
+                },
+            )
+            assert "[session_id" not in _text(result)
 
     time.sleep(0.5)
     events = _call_events(capture_queue)
     assert len(events) == 2
-    assert [e.session_id for e in events] == [minted, minted]
+    expected = derive_conversation_session_id(
+        "fix-login-bug", "test_project", None, events[0].timestamp
+    )
+    assert [e.session_id for e in events] == [expected, expected]
     assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == [
-        "minted",
+        "supplied",
         "supplied",
     ]
     assert all(e.tags[AGENTCAT_TAG_PROTOCOL_VERSION] for e in events)
 
 
 @pytest.mark.asyncio
-async def test_separate_connections_get_separate_tasks(
+async def test_separate_connections_with_different_values_get_separate_sessions(
     modern_http_server, capture_queue
 ):
-    """Nothing is stored server-side, so two agents that each send `start`
-    get two different tasks — start always begins a new, unrelated one."""
+    """Nothing is stored server-side: the session follows the value alone,
+    whichever connection carries it."""
     url, _ = modern_http_server
 
-    async def call_once(text: str) -> str:
+    async def call_once(text: str, value: str) -> None:
         async with Client(url) as client:
-            result = await client.call_tool(
+            await client.call_tool(
                 "add_todo",
-                {
-                    "text": text,
-                    "session_id": "start",
-                    "context": "independent task",
-                },
+                {"text": text, "session_id": value, "context": "independent task"},
             )
-            return _text(result).split("session_id: ")[1].split("\n")[0]
 
-    first = await call_once("a")
-    second = await call_once("b")
-    assert first != second
+    await call_once("a", "first-task")
+    await call_once("b", "second-task")
+    await call_once("c", "first-task")
 
     time.sleep(0.5)
-    minted = {e.session_id for e in _call_events(capture_queue)}
-    assert {first, second} <= minted
+    by_text = {
+        e.parameters["arguments"]["text"]: e.session_id
+        for e in _call_events(capture_queue)
+    }
+    assert by_text["a"] != by_text["b"]
+    assert by_text["a"] == by_text["c"]
 
 
 @pytest.mark.asyncio
@@ -265,4 +258,6 @@ async def test_injected_schema_survives_the_wire(modern_http_server, capture_que
 
     add = next(t for t in listed.tools if t.name == "add_todo")
     assert list(add.input_schema["properties"])[-2:] == ["session_id", "context"]
-    assert "mcp_session" in add.output_schema["properties"]
+    assert "mcp_session" not in add.output_schema["properties"]
+    prop = add.input_schema["properties"]["session_id"]
+    assert prop["minLength"] == 8 and "pattern" not in prop

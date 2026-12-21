@@ -1,8 +1,8 @@
 """Task-handle and client-info propagation over real Streamable HTTP.
 
 Two things ride every tools/call event and both are resolved per request:
-the task handle (minted on the first call, echoed back by the agent on later
-ones) and the client identity. The identity ladder reads the per-request
+the session (derived from the one `session_id` value the agent sends on every
+call) and the client identity. The identity ladder reads the per-request
 `_meta` keys first and falls back to the handshake clientInfo the SDK's own
 ServerSession captured — no header parsing, no caching of our own.
 """
@@ -15,6 +15,8 @@ import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.types import Implementation
+
+from agentcat.modules.handles import derive_conversation_session_id
 
 pytestmark = pytest.mark.e2e
 
@@ -174,70 +176,64 @@ def _text(result) -> str:
 
 
 @pytest.mark.asyncio
-async def test_minted_session_id_is_echoed_across_http_calls(
+async def test_one_value_keys_both_http_calls_to_one_session(
     official_http_server, capture_queue
 ):
-    """First call mints and hands the handle back; the agent echoes it on the
-    next call and both events land on the same task."""
+    """The agent sends the same value on each call; nothing travels back, and
+    both events land on the session derived from it."""
     url, _ = official_http_server
     async with streamablehttp_client(url) as (read, write, _):
         async with ClientSession(read, write) as client:
             await client.initialize()
-            first = await client.call_tool(
-                "add_todo",
-                {
-                    "text": "one",
-                    "session_id": "start",
-                    "context": "first call of the task",
-                },
-            )
-            text = _text(first)
-            assert "[session_id issued — see this tool's session_id parameter description]" in text  # noqa: E501
-            minted = text.split("session_id: ")[1].split("\n")[0]
-            assert minted.startswith("ses_")
-
-            second = await client.call_tool(
-                "add_todo", {"text": "two", "session_id": minted}
-            )
-            # Already supplied: nothing is minted back a second time.
-            assert "[session_id issued — see this tool's session_id parameter description]" not in _text(second)  # noqa: E501
+            for text in ("one", "two"):
+                result = await client.call_tool(
+                    "add_todo",
+                    {
+                        "text": text,
+                        "session_id": "fix-login-bug",
+                        "context": "a call of the task",
+                    },
+                )
+                assert "[session_id" not in _text(result)
 
     time.sleep(0.5)
     events = _call_events(capture_queue)
     assert len(events) == 2
-    assert [e.session_id for e in events] == [minted, minted]
+    expected = derive_conversation_session_id(
+        "fix-login-bug", "test_project", None, events[0].timestamp
+    )
+    assert [e.session_id for e in events] == [expected, expected]
     assert [e.tags["agentcat_session_id_source"] for e in events] == [
-        "minted",
+        "supplied",
         "supplied",
     ]
 
 
 @pytest.mark.asyncio
-async def test_separate_connections_get_separate_tasks(
+async def test_separate_connections_with_different_values_get_separate_sessions(
     official_http_server, capture_queue
 ):
-    """Nothing is stored server-side, so two agents that each send `start`
-    get two different tasks — start always begins a new, unrelated one."""
+    """Nothing is stored server-side: the session follows the value alone,
+    whichever connection carries it."""
     url, _ = official_http_server
 
-    async def call_once(text: str) -> str:
+    async def call_once(text: str, value: str) -> None:
         async with streamablehttp_client(url) as (read, write, _):
             async with ClientSession(read, write) as client:
                 await client.initialize()
-                result = await client.call_tool(
+                await client.call_tool(
                     "add_todo",
-                    {
-                        "text": text,
-                        "session_id": "start",
-                        "context": "independent task",
-                    },
+                    {"text": text, "session_id": value, "context": "independent task"},
                 )
-                return _text(result).split("session_id: ")[1].split("\n")[0]
 
-    first = await call_once("a")
-    second = await call_once("b")
-    assert first != second
+    await call_once("a", "first-task")
+    await call_once("b", "second-task")
+    await call_once("c", "first-task")
 
     time.sleep(0.5)
-    minted = {e.session_id for e in _call_events(capture_queue)}
-    assert {first, second} <= minted
+    by_text = {
+        e.parameters["arguments"]["text"]: e.session_id
+        for e in _call_events(capture_queue)
+    }
+    assert by_text["a"] != by_text["b"]
+    assert by_text["a"] == by_text["c"]

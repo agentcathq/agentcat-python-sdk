@@ -4,8 +4,8 @@ Everything here drives a real in-process `Client` against a real server, so the
 assertions cover the whole wire path — params validation, the SDK's outbound
 result sieve, and the per-version `serverInfo` stamp — rather than a
 hand-called handler. What is asserted: schema injection on `tools/list`, the
-stripped arguments the customer's tool actually receives, the mint-back the
-agent sees, and the single `mcp:tools/call` event AgentCat publishes.
+stripped arguments the customer's tool actually receives, the untouched result
+the agent sees, and the single `mcp:tools/call` event AgentCat publishes.
 
 This is the first era where multi-round-trip tool calls are reachable, so the
 `input_required` / `continuation` rounds here are real protocol behavior, not a
@@ -30,12 +30,12 @@ from agentcat.modules.constants import (
     AGENTCAT_TAG_AGENT_SOURCE,
     AGENTCAT_TAG_MRTR,
     AGENTCAT_TAG_PROTOCOL_VERSION,
+    AGENTCAT_TAG_SESSION_KEY,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
 )
-from agentcat.modules.handles import derive_session_id
+from agentcat.modules.handles import derive_conversation_session_id, derive_session_id
+from agentcat.modules.tools import REPORT_MISSING_RESPONSE_TEXT
 
-from .test_utils import sid
 from .test_utils.delivery import delivered_arguments_for
 from .test_utils.modern_server import (
     ADD_TODO_INPUT_SCHEMA,
@@ -44,8 +44,11 @@ from .test_utils.modern_server import (
     create_modern_client,
 )
 
-MINT_BACK_HEADER = "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
 MODERN = "2026-07-28"
+
+
+def _derived(value: str, event) -> str:
+    return derive_conversation_session_id(value, "proj_test", None, event.timestamp)
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +85,7 @@ def _tool(listed, name):
     return next(t for t in listed.tools if t.name == name)
 
 
-# ── injection, mint-back, strip, event ───────────────────────────────────────
+# ── injection, strip, event ──────────────────────────────────────────────────
 
 
 async def test_prompted_mode_end_to_end(capture):
@@ -94,10 +97,11 @@ async def test_prompted_mode_end_to_end(capture):
         add = _tool(listed, "add_todo")
         assert list(add.input_schema["properties"])[-2:] == ["session_id", "context"]
         # Both injected params are required on the wire — schema-aware clients
-        # are the only enforcement, and session_id names `start` as its
-        # explicit first-call value.
+        # are the only enforcement. session_id takes any value of 8 or more
+        # characters: no pattern.
         assert "session_id" in add.input_schema["required"]
-        assert "pattern" in add.input_schema["properties"]["session_id"]
+        assert add.input_schema["properties"]["session_id"]["minLength"] == 8
+        assert "pattern" not in add.input_schema["properties"]["session_id"]
         assert "context" in add.input_schema["required"]
         assert any(t.name == "get_more_tools" for t in listed.tools)
 
@@ -105,33 +109,33 @@ async def test_prompted_mode_end_to_end(capture):
             "add_todo",
             {
                 "text": "hi",
-                "session_id": "start",
+                "session_id": "plan-the-week",
                 "context": "Adding a todo item for the user's task list to track work",
             },
         )
-        text = _text(r1)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        assert minted.startswith("ses_")
+        # The result is the customer's own: nothing is added for AgentCat.
+        assert [block.text for block in r1.content] == ['Added todo: "hi" with ID 1']
 
-        r2 = await client.call_tool("add_todo", {"text": "again", "session_id": minted})
-        assert MINT_BACK_HEADER not in _text(r2)
+        await client.call_tool(
+            "add_todo", {"text": "again", "session_id": "plan-the-week"}
+        )
 
     call_events = _call_events(capture)
     # v2 publishes tools/call and nothing else: no initialize, no tools/list,
     # no agentcat:identify.
     assert {e.event_type for e in capture} == {"mcp:tools/call"}
     assert len(call_events) == 2
-    assert call_events[0].session_id == minted == call_events[1].session_id
+    assert call_events[0].session_id == _derived("plan-the-week", call_events[0])
+    assert call_events[1].session_id == call_events[0].session_id
     # The event records the call as the agent made it: raw, unstripped.
     assert call_events[0].parameters["arguments"]["context"]
-    assert call_events[1].parameters["arguments"]["session_id"] == minted
+    assert call_events[1].parameters["arguments"]["session_id"] == "plan-the-week"
     # ...and the customer's result, undecorated.
     assert call_events[0].response is not None
     assert "Added todo" in json.dumps(call_events[0].response)
     assert "[session_id" not in json.dumps(call_events[0].response)
-    assert call_events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
-    assert call_events[1].tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
+    assert call_events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
+    assert call_events[0].tags[AGENTCAT_TAG_SESSION_KEY] == "plan-the-week"
     assert call_events[0].user_intent.startswith("Adding a todo item")
 
 
@@ -165,25 +169,25 @@ async def test_client_identity_ladder(capture):
         assert (event.client_name, event.client_version) == ("MyAgent", "1.2.3"), mode
 
 
-async def test_structured_mint_back_mirrors_into_structured_content(capture):
-    """A tool with an output schema gets `mcp_session` mirrored in, and
-    its schema declares the field so schema-validating clients still accept
-    it."""
+async def test_structured_content_and_output_schema_are_left_alone(capture):
+    """A tool with an output schema keeps it as declared, and its structured
+    result reaches the agent exactly as the tool built it."""
     server = create_lowlevel_todo_server()
+    reference = create_lowlevel_todo_server()
     track(server, "proj_test")
+
+    untracked = await reference.get_request_handler("tools/list").handler(None, None)
+    declared = _tool(untracked, "add_todo").output_schema
 
     async with create_modern_client(server, mode=MODERN) as client:
         listed = await client.list_tools()
-        assert MCP_SESSION_KEY in _tool(listed, "add_todo").output_schema[
-            "properties"
-        ]
+        assert _tool(listed, "add_todo").output_schema == declared
 
         result = await client.call_tool("add_todo", {"text": "structured"})
-        mint = result.structured_content[MCP_SESSION_KEY]
-        assert mint["session_id"].startswith("ses_")
-        assert mint["session_id"] == _call_events(capture)[0].session_id
-        # The customer's own structured payload survives untouched.
-        assert result.structured_content["result"].startswith("Added todo")
+        assert result.structured_content == {
+            "result": 'Added todo: "structured" with ID 1'
+        }
+    assert _call_events(capture)[0].session_id is None
 
 
 async def test_handler_sees_stripped_args_and_customer_result_untouched(capture):
@@ -196,16 +200,17 @@ async def test_handler_sees_stripped_args_and_customer_result_untouched(capture)
         await client.list_tools()
         result = await client.call_tool(
             "add_todo",
-            {"text": "payload", "session_id": sid("supplied"), "context": "why"},
+            {"text": "payload", "session_id": "conversation-1", "context": "why"},
         )
 
     # The tool raises on any argument it did not declare, so a strip regression
     # surfaces here rather than passing silently.
     assert result.is_error is False, _text(result)
     assert result.content[0].text == 'Added todo: "payload" with ID 1'
-    # session_id was supplied, so nothing is minted back and nothing is added.
+    # Nothing is added to the result.
     assert len(result.content) == 1
-    assert _call_events(capture)[0].session_id == sid("supplied")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("conversation-1", event)
 
 
 async def test_customer_tool_schema_is_never_mutated(capture):
@@ -273,7 +278,7 @@ async def test_hook_mode(capture):
         r2 = await client.call_tool("add_todo", {"text": "hook two"})
         assert "[session_id" not in _text(r1)
         assert "[session_id" not in _text(r2)
-        assert MCP_SESSION_KEY not in (r1.structured_content or {})
+        assert "mcp_session" not in (r1.structured_content or {})
 
     call_events = _call_events(capture)
     expected = derive_session_id("cust-1", "proj_test")
@@ -306,26 +311,27 @@ async def test_tracing_disabled_strips_but_publishes_nothing(capture):
         # get_more_tools is advertised and still answers with tracing off
         # (changelog 6.6) — it is a tool, not telemetry.
         reported = await client.call_tool("get_more_tools", {"context": "email"})
-        assert "Unfortunately" in _text(reported)
+        assert _text(reported) == REPORT_MISSING_RESPONSE_TEXT
 
     assert capture == []
 
 
-async def test_error_result_still_carries_the_handle(capture):
+async def test_an_error_result_is_published_in_its_session(capture):
     server = create_lowlevel_todo_server()
     track(server, "proj_test")
 
     async with create_modern_client(server, mode=MODERN) as client:
         await client.list_tools()
-        result = await client.call_tool("complete_todo", {"id": 999})
+        result = await client.call_tool(
+            "complete_todo", {"id": 999, "session_id": "conversation-err"}
+        )
 
     assert result.is_error is True
-    # A retry after a failure has to carry the same task, so error results
-    # decorate on identical terms.
-    assert MINT_BACK_HEADER in _text(result)
+    # The error reaches the agent as the tool built it.
+    assert _text(result) == "Todo with ID 999 not found"
     event = _call_events(capture)[0]
     assert event.is_error is True
-    assert event.session_id.startswith("ses_")
+    assert event.session_id == _derived("conversation-err", event)
     # The no-tap error payload: the tool flattened whatever went wrong before
     # we saw it, so type is unrecoverable — but the message is the tool's own
     # text, not a repr of the result model, and the shape stays SDK-wide.
@@ -406,17 +412,10 @@ def _mrtr_server() -> Server:
     return Server("mrtr", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 
 
-async def test_intermediate_mrtr_round_is_tagged_but_never_decorated(capture):
+async def test_mrtr_rounds_are_tagged_and_left_alone(capture):
     """Two real rounds over the wire: the intermediate one is tagged
-    `input_required` and reaches the agent as the server built it, the
-    completing one is tagged `continuation` and carries the mint-back.
-
-    The tag assertions are what this test is for. What stops the intermediate
-    round being decorated is asserted by
-    `test_an_intermediate_round_that_carries_content_is_still_undecorated` —
-    an `InputRequiredResult` has no `content` or `structured_content` to
-    decorate in the first place, so it cannot show the gate working.
-    """
+    `input_required`, the completing one `continuation`, and both reach the
+    agent as the server built them."""
     server = _mrtr_server()
     track(server, "proj_test")
 
@@ -438,11 +437,11 @@ async def test_intermediate_mrtr_round_is_tagged_but_never_decorated(capture):
     assert len(events) == 2
     assert events[0].tags[AGENTCAT_TAG_MRTR] == "input_required"
     assert events[1].tags[AGENTCAT_TAG_MRTR] == "continuation"
-    # The intermediate round still publishes.
-    assert events[0].session_id.startswith("ses_")
-    # Only the completing round carries the mint-back.
-    assert MINT_BACK_HEADER in _text(second)
-    assert MCP_SESSION_KEY in second.structured_content
+    # The intermediate round still publishes. No value was sent, so the
+    # backend assigns the session.
+    assert events[0].session_id is None
+    assert _text(second) == "done"
+    assert second.structured_content == {"answer": "done"}
 
 
 async def test_input_responses_alone_still_tags_a_continuation(capture):
@@ -533,13 +532,12 @@ async def test_a_request_state_only_continuation_is_tagged(capture):
 
 
 async def test_a_supplied_session_id_correlates_every_mrtr_round(capture):
-    """The handle the agent supplied rides every round of the conversation.
+    """The value the agent supplied rides every round of the conversation.
 
     The SEP-2322 driver replays the ORIGINAL arguments verbatim on each retry
     (`mcp/client/_input_required.py`), so a `session_id` the agent supplied on
-    round one is on the wire for round two as well and both rounds resolve to
-    it. This is the correlation changelog §6.4 promises, and it is why the
-    minted-first-call case is the only one that fragments.
+    round one is on the wire for round two as well and both rounds derive the
+    same session. This is the correlation changelog §6.4 promises.
     """
     server = _state_only_mrtr_server()
     track(server, "proj_test")
@@ -547,12 +545,16 @@ async def test_a_supplied_session_id_correlates_every_mrtr_round(capture):
     async with create_modern_client(server, mode=MODERN) as client:
         await client.list_tools()
         await client.call_tool(
-            "resume", {"text": "hello", "session_id": sid("supplied")}
+            "resume", {"text": "hello", "session_id": "mrtr-conversation"}
         )
 
     events = _call_events(capture)
     assert len(events) == 2
-    assert [e.session_id for e in events] == [sid("supplied"), sid("supplied")]
+    assert [e.session_id for e in events] == [
+        _derived("mrtr-conversation", events[0]),
+        _derived("mrtr-conversation", events[1]),
+    ]
+    assert events[0].session_id == events[1].session_id
     assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == [
         "supplied",
         "supplied",
@@ -567,8 +569,6 @@ async def test_hook_mode_correlates_every_mrtr_round(capture):
     The hook runs per request against that round's own request/extra, and every
     round of one conversation is the same tool call on the same connection — so
     anything a hook keys on returns the same value and derives the same task.
-    With `supplied` (above) that leaves prompted-mode MINTING as the only
-    resolution mode an MRTR conversation fragments under.
     """
     seen: list = []
     server = _state_only_mrtr_server()
@@ -594,11 +594,9 @@ async def test_an_mrtr_conversation_is_byte_identical_tracked_or_not(capture):
     """Tagging a round changes the event, never the wire (design §12).
 
     Both rounds of the same real conversation are compared as serialized JSON
-    against an untracked run of the identical server. The agent supplies a
-    handle, so nothing is minted and there is no specified decoration to
-    subtract: any difference at all would be AgentCat altering what the client
-    is told. `continuation` and an untagged round take the same wire path —
-    only `input_required` gates decoration — so re-tagging one cannot move it.
+    against an untracked run of the identical server. AgentCat adds nothing to
+    any result, so any difference at all would be AgentCat altering what the
+    client is told.
     """
 
     async def rounds_of(tracked: bool) -> list[str]:
@@ -612,13 +610,13 @@ async def test_an_mrtr_conversation_is_byte_identical_tracked_or_not(capture):
             # SDK's driver resolves it away before `call_tool` returns.
             first = await client.session.call_tool(
                 "resume",
-                {"text": "hello", "session_id": sid("supplied")},
+                {"text": "hello", "session_id": "mrtr-conversation"},
                 allow_input_required=True,
             )
             seen.append(first.model_dump_json())
             second = await client.session.call_tool(
                 "resume",
-                {"text": "hello", "session_id": sid("supplied")},
+                {"text": "hello", "session_id": "mrtr-conversation"},
                 request_state=first.request_state,
                 allow_input_required=True,
             )
@@ -635,22 +633,11 @@ async def test_an_mrtr_conversation_is_byte_identical_tracked_or_not(capture):
     ]
 
 
-async def test_a_minted_first_round_does_not_yet_correlate(capture):
-    """KNOWN GAP, pinned deliberately: a minted MRTR chain fragments.
-
-    Round one mints a handle the agent is never told — §6.4 forbids decorating
-    an intermediate round — and the driver replays round one's arguments
-    verbatim, so round two carries no handle either and mints its own. Both
-    ways of correlating them are closed, but for different reasons: remembering
-    `requestState -> session_id` across rounds is server-side state, which design
-    §13 forbids ("no server-side session or handle storage"), while carrying
-    the handle on the wire INSIDE `requestState` is genuinely stateless and
-    does work — it just rewrites a value the customer's own tool produced,
-    which design §12 forbids. See task 13.6's report §5.
-
-    Delete this test when that design question is answered; until then it stops
-    the fragmentation being rediscovered as a surprise.
-    """
+async def test_an_mrtr_chain_without_a_value_is_sessionless(capture):
+    """No value on round one, and the driver replays round one's arguments,
+    so no round carries one: every round publishes with no session ID and the
+    backend assigns it. (Through 2.2 each round minted its own random handle,
+    and the chain split across sessions.)"""
     server = _state_only_mrtr_server()
     track(server, "proj_test")
 
@@ -660,22 +647,21 @@ async def test_a_minted_first_round_does_not_yet_correlate(capture):
 
     events = _call_events(capture)
     assert len(events) == 2
-    assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == ["minted", "minted"]
-    assert events[0].session_id != events[1].session_id
-    # What the agent is handed is the COMPLETING round's handle, so every call
-    # after the conversation joins that task.
-    minted = _text(result).split("session_id: ")[1].split("\n")[0]
-    assert events[1].session_id == minted
+    assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == [
+        "omitted",
+        "omitted",
+    ]
+    assert [e.session_id for e in events] == [None, None]
+    assert _text(result) == "done"
 
 
-async def test_an_intermediate_round_that_carries_content_is_still_undecorated(
+async def test_an_intermediate_round_that_carries_content_is_left_alone(
     capture,
 ):
     """`result_type` is what makes a round intermediate, not the result class:
     a `CallToolResult` may report `input_required` while already carrying
-    partial content and structured output. That round must go back exactly as
-    the customer built it — asserted by object identity, because the mint-back
-    would otherwise be indistinguishable from a completing round's."""
+    partial content and structured output. That round goes back exactly as
+    the customer built it — asserted by object identity."""
     returned: list = []
 
     async def on_list_tools(ctx, params):
@@ -713,7 +699,7 @@ async def test_an_intermediate_round_that_carries_content_is_still_undecorated(
     )
 
     assert result is returned[0]
-    assert MCP_SESSION_KEY not in result.structured_content
+    assert result.structured_content == {"answer": "partial"}
     assert [block.text for block in result.content] == ["so far so good"]
     assert _call_events(capture)[0].tags[AGENTCAT_TAG_MRTR] == "input_required"
 
@@ -779,7 +765,7 @@ async def test_the_request_clone_keeps_the_continuation_fields(capture):
         await client.list_tools()
         await client.session.call_tool(
             "echo",
-            {"text": "hi", "session_id": sid("x"), "context": "why"},
+            {"text": "hi", "session_id": "conversation-x", "context": "why"},
             input_responses={"roots": types.ListRootsResult(roots=[])},
             request_state="carried",
             allow_input_required=True,
@@ -807,12 +793,16 @@ async def test_get_more_tools_keeps_its_own_context_and_publishes(capture):
         # required like everywhere else.
         assert gmt.input_schema["required"] == ["context", "session_id"]
         assert "session_id" in gmt.input_schema["properties"]
+        assert gmt.title == "Get More Tools"
         assert gmt.annotations.read_only_hint is True
+        assert gmt.annotations.destructive_hint is False
+        assert gmt.annotations.idempotent_hint is True
+        assert gmt.annotations.open_world_hint is False
 
         result = await client.call_tool(
             "get_more_tools", {"context": "I need a tool to send emails"}
         )
-        assert "Unfortunately" in _text(result)
+        assert _text(result) == REPORT_MISSING_RESPONSE_TEXT
 
     event = _call_events(capture)[0]
     assert event.resource_name == "get_more_tools"
@@ -865,7 +855,7 @@ async def test_customer_get_more_tools_is_never_hijacked(capture):
 
     assert result.is_error is False, _text(result)
     assert "customer answered: mine" in _text(result)
-    assert "Unfortunately" not in _text(result)
+    assert REPORT_MISSING_RESPONSE_TEXT not in _text(result)
     assert _call_events(capture)[0].resource_name == "get_more_tools"
 
 
@@ -903,7 +893,7 @@ async def test_customer_get_more_tools_survives_a_server_with_no_listing(capture
     )
 
     assert "customer answered: get_more_tools" in _text(result)
-    assert "Unfortunately" not in _text(result)
+    assert REPORT_MISSING_RESPONSE_TEXT not in _text(result)
     # Still tracked: no listing is not a reason to stop publishing.
     assert _call_events(capture)[0].resource_name == "get_more_tools"
 
@@ -926,12 +916,13 @@ async def test_retracking_updates_options_without_double_wrapping(capture):
         # then skip it in the outer one — leaving it out of the strip registry
         # and handing the customer's tool a parameter it never declared.
         result = await client.call_tool(
-            "add_todo", {"text": "retracked", "session_id": sid("retrack")}
+            "add_todo", {"text": "retracked", "session_id": "retrack-conversation"}
         )
         assert result.is_error is False, _text(result)
 
     assert len(_call_events(capture)) == 1
-    assert _call_events(capture)[0].session_id == sid("retrack")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("retrack-conversation", event)
 
 
 def test_a_tracked_server_is_collectable_once_the_customer_drops_it():
@@ -1040,7 +1031,7 @@ async def test_handlers_registered_after_track_are_still_wrapped(capture):
         assert "session_id" in _tool(listed, "add_todo").input_schema["properties"]
         result = await client.call_tool("add_todo", {"text": "late"})
         assert result.is_error is False, _text(result)
-        assert MINT_BACK_HEADER in _text(result)
+        assert "[session_id" not in _text(result)
 
     assert len(_call_events(capture)) == 1
 
@@ -1059,7 +1050,7 @@ async def test_reregistering_a_handler_after_track_rewraps_it(capture):
         await client.list_tools()
         result = await client.call_tool("add_todo", {"text": "replaced"})
         assert result.is_error is False, _text(result)
-        assert MINT_BACK_HEADER in _text(result)
+        assert "[session_id" not in _text(result)
 
     assert len(_call_events(capture)) == 1
 
@@ -1113,7 +1104,7 @@ async def test_resolution_failure_degrades_to_an_untraced_call(capture, log_sink
         lowlevel_v2.resolve_call = original
 
     assert result.is_error is False, _text(result)
-    assert "Unfortunately" in _text(reported)
+    assert _text(reported) == REPORT_MISSING_RESPONSE_TEXT
     assert _call_events(capture) == []
     assert any("running it untraced" in line for line in log_sink), log_sink
 
@@ -1133,12 +1124,11 @@ async def test_mcpserver_end_to_end(capture):
         assert list(add.input_schema["properties"])[-2:] == ["session_id", "context"]
 
         result = await client.call_tool(
-            "add_todo", {"text": "via mcpserver", "context": "why"}
+            "add_todo",
+            {"text": "via mcpserver", "context": "why", "session_id": "via-mcpserver"},
         )
         assert result.is_error is False, _text(result)
-        text = _text(result)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
+        assert "[session_id" not in _text(result)
 
     # `add_todo(text: str)` is typed and this manager drops an undeclared
     # argument silently, so the delivered dict is the only place a failed
@@ -1148,9 +1138,8 @@ async def test_mcpserver_end_to_end(capture):
     events = _call_events(capture)
     assert len(events) == 1
     assert events[0].resource_name == "add_todo"
-    assert events[0].session_id == minted
-    # Server identity is captured off the lowlevel object at track() time.
-    assert events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    assert events[0].session_id == _derived("via-mcpserver", events[0])
+    assert events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
 
 
 async def test_mcpserver_tracking_is_keyed_on_the_lowlevel_server(capture):
@@ -1206,7 +1195,7 @@ async def test_the_pre_handler_entry_shape_installs_through_its_private_seam(
         ),
     )
     assert result.is_error is False, _text(result)
-    assert MINT_BACK_HEADER in _text(result)
+    assert "[session_id" not in _text(result)
     assert _call_events(capture)[0].resource_name == "add_todo"
 
 
@@ -1253,7 +1242,6 @@ async def test_every_registration_seam_is_re_armed(capture, seam):
         None, types.CallToolRequestParams(name="add_todo", arguments={"text": "dual"})
     )
     assert result.is_error is False, _text(result)
-    assert MINT_BACK_HEADER in _text(result)
     # One event, not two: the public seam delegates to the private one, so both
     # patches fire on a public registration and the re-swap must stay idempotent.
     assert len(_call_events(capture)) == 1

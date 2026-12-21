@@ -17,6 +17,8 @@ import pytest
 from mcp.client import Client
 from mcp.types import Implementation
 
+from agentcat.modules.handles import derive_conversation_session_id
+
 pytestmark = pytest.mark.e2e
 
 # Read by `tests/e2e/official_modern/conftest.py`.
@@ -37,16 +39,21 @@ async def test_a_task_handle_survives_with_no_server_side_session(
     """Nothing is held server-side, and the task is carried anyway."""
     url, _ = modern_http_server
     async with Client(url) as client:
-        first = await client.call_tool(
-            "add_todo", {"text": "s", "context": "stateless first call"}
+        await client.call_tool(
+            "add_todo",
+            {"text": "s", "session_id": "stateless-task", "context": "first call"},
         )
-        minted = _text(first).split("session_id: ")[1].split("\n")[0]
-        await client.call_tool("add_todo", {"text": "s2", "session_id": minted})
+        await client.call_tool(
+            "add_todo", {"text": "s2", "session_id": "stateless-task"}
+        )
 
     time.sleep(0.5)
     events = _call_events(capture_queue)
     assert len(events) == 2
-    assert [e.session_id for e in events] == [minted, minted]
+    expected = derive_conversation_session_id(
+        "stateless-task", "test_project", None, events[0].timestamp
+    )
+    assert [e.session_id for e in events] == [expected, expected]
 
 
 async def test_concurrent_clients_never_wear_each_others_name(

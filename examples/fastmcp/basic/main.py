@@ -14,8 +14,8 @@
 This shows the simplest possible AgentCat setup — one track() call — on the
 community FastMCP framework. Every tool call is captured automatically, and
 AgentCat correlates the calls belonging to one session through the session_id
-parameter it adds to each tool schema and mints back to the agent on its
-first call.
+parameter it adds to each tool schema: the agent sends one value for the whole
+conversation.
 
 The explicit fastmcp-slim pin matters: fastmcp 4 is a prerelease, and uv only
 honors prerelease versions named on DIRECT dependencies — the transitive

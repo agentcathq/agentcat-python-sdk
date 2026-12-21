@@ -18,22 +18,14 @@ import time
 import pytest
 from mcp.client import Client
 
-from agentcat.modules.constants import (
-    AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
-)
+from agentcat.modules.constants import AGENTCAT_TAG_SESSION_SOURCE
+from agentcat.modules.handles import derive_conversation_session_id
 from tests.test_utils.delivery import delivered_arguments_for
 from tests.test_utils.modern_server import create_mcpserver_todo_server
-
-from ...test_utils import sid
 
 pytestmark = pytest.mark.e2e
 
 SERVER_FACTORY = create_mcpserver_todo_server
-
-MINT_BACK_HEADER = (
-    "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
-)
 
 
 def _call_events(capture_queue):
@@ -53,17 +45,17 @@ async def test_mcpserver_injects_strips_and_publishes(
         listed = await client.list_tools()
         add = next(t for t in listed.tools if t.name == "add_todo")
         assert list(add.input_schema["properties"])[-2:] == ["session_id", "context"]
-        assert MCP_SESSION_KEY in add.output_schema["properties"]
+        assert "mcp_session" not in add.output_schema["properties"]
 
         result = await client.call_tool(
             "add_todo",
             {"text": "over http", "session_id": "start", "context": "why"},
         )
         assert result.is_error is False, _text(result)
-        text = _text(result)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        assert result.structured_content[MCP_SESSION_KEY]["session_id"] == minted
+        assert "[session_id" not in _text(result)
+        assert result.structured_content == {
+            "result": result.structured_content["result"]
+        }
         assert result.structured_content["result"].startswith("Added todo")
 
     # The tool layer never saw `context` — the only observation on this shape
@@ -74,8 +66,9 @@ async def test_mcpserver_injects_strips_and_publishes(
     time.sleep(0.5)
     events = _call_events(capture_queue)
     assert [e.resource_name for e in events] == ["add_todo"]
-    assert events[0].session_id == minted
-    assert events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    # `start` is no value: the backend assigns the session.
+    assert events[0].session_id is None
+    assert events[0].tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
     # The event carries the RAW arguments — the sentinel as the agent sent
     # it — and the UNDECORATED response.
     assert events[0].parameters["arguments"] == {
@@ -83,27 +76,25 @@ async def test_mcpserver_injects_strips_and_publishes(
         "session_id": "start",
         "context": "why",
     }
-    assert MCP_SESSION_KEY not in (events[0].response or {}).get(
-        "structuredContent", {}
-    )
-    assert MCP_SESSION_KEY not in (events[0].response or {}).get(
-        "structured_content", {}
-    )
+    assert "mcp_session" not in (events[0].response or {}).get("structuredContent", {})
+    assert "mcp_session" not in (events[0].response or {}).get("structured_content", {})
 
 
 @pytest.mark.asyncio
-async def test_mcpserver_echoed_handle_is_not_minted_again(
+async def test_mcpserver_derives_the_session_from_the_value(
     modern_http_server, capture_queue
 ):
     url, _ = modern_http_server
     async with Client(url) as client:
         result = await client.call_tool(
-            "list_todos", {"session_id": sid("supplied_over_http")}
+            "list_todos", {"session_id": "supplied-over-http"}
         )
         assert result.is_error is False, _text(result)
-        assert MINT_BACK_HEADER not in _text(result)
+        assert "[session_id" not in _text(result)
 
     time.sleep(0.5)
     event = _call_events(capture_queue)[-1]
-    assert event.session_id == sid("supplied_over_http")
+    assert event.session_id == derive_conversation_session_id(
+        "supplied-over-http", "test_project", None, event.timestamp
+    )
     assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"

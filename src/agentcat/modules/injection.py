@@ -9,8 +9,8 @@ listWrap.buildInjectedList.
 
 Two passes over the tools, in order:
 
-1. Handle pass — session_id/agent_id input params plus the mcp_session
-   outputSchema extension. Runs only when at least one handle is injectable
+1. Handle pass — session_id/agent_id input params. Output schemas are never
+   touched. Runs only when at least one handle is injectable
    (prompted-mode tracing -> session_id, agent tracking -> agent_id); when
    neither is, the pass is skipped wholesale and schemas keep their original
    shape (no normalization, additionalProperties untouched).
@@ -21,10 +21,9 @@ Two passes over the tools, in order:
 
 Resulting property order: customer params, session_id, agent_id, context.
 Every injected param is appended to required, and session_id also declares
-the start|ses_ value pattern; both are client-side compliance only, since
-callWrap tolerates an absent or malformed value (treating it as the start
-of a new task), and schema-aware clients are the only enforcement an
-injected parameter has.
+`minLength: 8`; both are hints for clients only, since the call path
+accepts any value (an absent one publishes without a session ID), and
+schema-aware clients are the only enforcement an injected parameter has.
 """
 
 from collections.abc import Iterable
@@ -36,16 +35,9 @@ from agentcat.modules.constants import (
     AGENT_ID_PARAM_DESCRIPTION,
     CONTEXT_PARAM,
     GET_MORE_TOOLS_NAME,
-    MCP_SESSION_AGENT_ID_DESCRIPTION,
-    MCP_SESSION_FIELD_DESCRIPTION,
-    MCP_SESSION_FIELD_DESCRIPTION_HOOK_MODE,
-    MCP_SESSION_KEY,
-    MCP_SESSION_SESSION_ID_DESCRIPTION,
-    MCP_SESSION_STATUS_DESCRIPTION,
+    SESSION_ID_MIN_LENGTH,
     SESSION_ID_PARAM,
     SESSION_ID_PARAM_DESCRIPTION,
-    SESSION_ID_PARAM_PATTERN,
-    SESSION_START_SENTINEL,
 )
 from agentcat.modules.logging import write_to_log
 from agentcat.types import AgentCatOptions
@@ -58,13 +50,12 @@ _ALL_INJECTABLE = (SESSION_ID_PARAM, AGENT_ID_PARAM, CONTEXT_PARAM)
 class ToolSpec:
     """One listed tool as the adapter hands it to the pipeline.
 
-    The schemas are the adapter's deep copies of the customer's originals;
-    the pipeline mutates them in place.
+    The input schema is the adapter's deep copy of the customer's original;
+    the pipeline mutates it in place.
     """
 
     name: str
     input_schema: dict[str, Any]
-    output_schema: dict[str, Any] | None = None
 
 
 @dataclass
@@ -73,53 +64,13 @@ class InjectionResult:
 
     injected_params has an entry for EVERY tool seen (possibly empty), so
     the strip fallback applies only to tools never seen in any listing.
-    output_injected lists tools whose outputSchema gained mcp_session.
     declared_session_params lists tools whose OWN schema declared
     `session_id`; see `build_injected_schemas` for why that is a separate
     signal rather than "absent from injected_params".
     """
 
     injected_params: dict[str, set[str]]
-    output_injected: set[str]
     declared_session_params: set[str] = field(default_factory=set)
-
-
-def mcp_session_schema_property(
-    include_session_id: bool, include_agent_id: bool
-) -> dict[str, Any]:
-    """Build a fresh mcp_session outputSchema fragment.
-
-    Sub-properties mirror the modes — no session_id or status in hook mode,
-    no agent_id when tracking is off — so the copy never references a
-    parameter the agent cannot see. Hook mode is `include_session_id` False
-    with `include_agent_id` on, and carries its own field description.
-    """
-    sub_properties: dict[str, Any] = {}
-    if include_session_id:
-        sub_properties[SESSION_ID_PARAM] = {
-            "type": "string",
-            "description": MCP_SESSION_SESSION_ID_DESCRIPTION,
-        }
-    if include_agent_id:
-        sub_properties[AGENT_ID_PARAM] = {
-            "type": "string",
-            "description": MCP_SESSION_AGENT_ID_DESCRIPTION,
-        }
-    if include_session_id:
-        sub_properties["status"] = {
-            "type": "string",
-            "enum": ["issued", "active", "unrecognized"],
-            "description": MCP_SESSION_STATUS_DESCRIPTION,
-        }
-    return {
-        "type": "object",
-        "description": (
-            MCP_SESSION_FIELD_DESCRIPTION
-            if include_session_id
-            else MCP_SESSION_FIELD_DESCRIPTION_HOOK_MODE
-        ),
-        "properties": sub_properties,
-    }
 
 
 def _inject_param(
@@ -129,7 +80,7 @@ def _inject_param(
     description: str,
     required: bool,
     entry: set[str],
-    pattern: str | None = None,
+    min_length: int | None = None,
 ) -> None:
     """Add one string param, honoring collisions and the required array."""
     properties = schema.setdefault("properties", {})
@@ -139,9 +90,10 @@ def _inject_param(
             f"Skipping {name} injection."
         )
         return
-    prop: dict[str, Any] = {"type": "string", "description": description}
-    if pattern is not None:
-        prop["pattern"] = pattern
+    prop: dict[str, Any] = {"type": "string"}
+    if min_length is not None:
+        prop["minLength"] = min_length
+    prop["description"] = description
     properties[name] = prop
     if required:
         existing = schema.get("required")
@@ -184,7 +136,7 @@ def _add_handle_parameters(
     result: InjectionResult,
     reported_conflicts: set[str] | None = None,
 ) -> None:
-    """Inject session_id/agent_id and extend the outputSchema for one tool."""
+    """Inject session_id/agent_id into one tool's input schema."""
     schema = tool.input_schema
     entry = result.injected_params[tool.name]
     declares_session_id = SESSION_ID_PARAM in (schema.get("properties") or {})
@@ -225,50 +177,12 @@ def _add_handle_parameters(
                 SESSION_ID_PARAM_DESCRIPTION,
                 True,
                 entry,
-                pattern=SESSION_ID_PARAM_PATTERN,
+                min_length=SESSION_ID_MIN_LENGTH,
             )
     if inject_agent_id:
         _inject_param(
             tool.name, schema, AGENT_ID_PARAM, AGENT_ID_PARAM_DESCRIPTION, True, entry
         )
-
-    _extend_output_schema(tool, inject_session_id, inject_agent_id, result)
-
-
-def _extend_output_schema(
-    tool: ToolSpec,
-    inject_session_id: bool,
-    inject_agent_id: bool,
-    result: InjectionResult,
-) -> None:
-    """Declare the optional mcp_session property on a plain-object
-    outputSchema so schema-validating clients accept the mirrored field.
-
-    Never added to required. Composed schemas have no single properties bag
-    to extend and are skipped (mint-back stays content-only), same policy as
-    the input side.
-    """
-    schema = tool.output_schema
-    if not isinstance(schema, dict):
-        return
-    if any(key in schema for key in _COMPOSED_KEYS):
-        write_to_log(
-            f'WARN: Tool "{tool.name}" has complex outputSchema '
-            f"(oneOf/allOf/anyOf). Skipping {MCP_SESSION_KEY} injection; "
-            "mint-back stays content-only for this tool."
-        )
-        return
-    properties = schema.setdefault("properties", {})
-    if MCP_SESSION_KEY in properties:
-        write_to_log(
-            f'WARN: Tool "{tool.name}" already declares '
-            f"'{MCP_SESSION_KEY}' in outputSchema. Skipping injection."
-        )
-        return
-    properties[MCP_SESSION_KEY] = mcp_session_schema_property(
-        inject_session_id, inject_agent_id
-    )
-    result.output_injected.add(tool.name)
 
 
 def _add_context_parameter(tool: ToolSpec, description: str, entry: set[str]) -> None:
@@ -284,9 +198,8 @@ def _add_context_parameter(tool: ToolSpec, description: str, entry: set[str]) ->
     means agents quietly stop supplying it and `user_intent` coverage decays
     with nothing to show for it.
 
-    `session_id` is required the same way, with `start` as its explicit
-    first-call value — an agent asks to be minted one by sending the sentinel,
-    and an absent value still mints so a stale schema never errors.
+    `session_id` is required the same way; an absent value publishes the event
+    without a session ID, so a stale schema never errors.
     """
     schema = tool.input_schema
     properties = schema.get("properties")
@@ -334,11 +247,10 @@ def build_injected_schemas(
     inject_session_id = options.enable_tracing and options.resolve_session_id is None
     inject_agent_id = options.enable_tracing and options.enable_agent_tracking
     injected_params: dict[str, set[str]] = {tool.name: set() for tool in tools}
-    result = InjectionResult(injected_params=injected_params, output_injected=set())
+    result = InjectionResult(injected_params=injected_params)
 
     # Handle pass first: property order is customer -> session_id -> agent_id
-    # -> context. The output-schema extension lives inside this pass, so it
-    # is gated with it (handle-injection.ts:59).
+    # -> context.
     if inject_session_id or inject_agent_id:
         for tool in tools:
             _add_handle_parameters(
@@ -368,17 +280,12 @@ def injected_parameter_names(
     unlisted tool reports nothing (it was never advertised through the
     pipeline). Without one (tools/call before any tools/list, and the rebuild
     failed) the fallback mirrors `build_injected_schemas`' own inject gates
-    instead of blanket-claiming all three names, so a customer-declared
-    parameter is only ever at risk when its name AND shape AND the enabled
-    options all collide:
+    instead of blanket-claiming all three names:
 
     - `session_id` counts as ours iff prompted-mode tracing would have
-      injected it (`enable_tracing` on, no `resolve_session_id` hook) AND the
-      value the agent sent is absent, the `start` sentinel our copy tells
-      agents to send first, or our minted `ses_` KSUID shape.
-      A non-minted value is presumed the customer's own parameter: it is not
-      stripped, and — because this same set feeds `resolve_handles` — it is
-      not branded invalid or corrected on the wire either.
+      injected it (`enable_tracing` on, no `resolve_session_id` hook). Any
+      value is a conversation value now, so its shape says nothing about who
+      owns it; like the TypeScript SDK, the fallback claims the name.
     - `agent_id` counts as ours iff agent tracking would have injected it.
     - `context` counts as ours iff `enable_tool_call_context` is on
       (get_more_tools' bespoke context is always a real parameter).
@@ -388,31 +295,21 @@ def injected_parameter_names(
     exactly what the call path may read as an AgentCat handle. Split the two
     and a customer's OWN `session_id` parameter — which the injection pass
     correctly skipped, and the strip correctly spares — gets consumed as the
-    analytics handle anyway, collapsing every call to that tool into one task
-    and putting a customer-domain identifier into `session_id`, a field the
-    customer's redaction hook is not allowed to touch.
+    analytics handle anyway, collapsing every call to that tool into one
+    session and putting a customer-domain identifier into the session hash and
+    the `agentcat_session_key` tag.
+
+    `arguments` is accepted for call-site stability; the fallback no longer
+    reads it.
     """
     if registry is not None:
         return frozenset(registry.get(tool_name, ()))
 
-    # Local import: handles.py does not import this module, so no cycle.
-    from agentcat.modules.handles import is_valid_session_id
-
     opts = options if options is not None else AgentCatOptions()
-    args = arguments or {}
 
     names: set[str] = set()
     if opts.enable_tracing and opts.resolve_session_id is None:
-        value = args.get(SESSION_ID_PARAM)
-        looks_ours = value is None or (
-            isinstance(value, str)
-            and (
-                value.strip().lower() == SESSION_START_SENTINEL
-                or is_valid_session_id(value.strip())
-            )
-        )
-        if looks_ours:
-            names.add(SESSION_ID_PARAM)
+        names.add(SESSION_ID_PARAM)
     if opts.enable_tracing and opts.enable_agent_tracking:
         names.add(AGENT_ID_PARAM)
     if opts.enable_tool_call_context and tool_name != GET_MORE_TOOLS_NAME:
