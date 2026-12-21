@@ -40,6 +40,7 @@ from agentcat.modules.constants import (
 )
 from agentcat.modules.handles import derive_conversation_session_id
 
+from .conftest import MCP_VERSION
 from .test_utils.flavors import Called, Flavor, flavors
 
 PROJECT = "proj_tolerance"
@@ -278,6 +279,10 @@ async def test_a_missing_or_non_string_agent_id_or_context_reaches_the_handler(
 # ── controls: the validation above is live, and the listed hint is kept ──────
 
 
+@pytest.mark.skipif(
+    MCP_VERSION < (1, 10),
+    reason="MCP below 1.10 does not validate tool arguments against the schema.",
+)
 @pytest.mark.parametrize(
     "flavor",
     [f for f in flavors() if f.id == "lowlevel-v1"],
