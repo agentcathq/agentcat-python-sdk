@@ -67,7 +67,7 @@ project_id = os.environ.get("AGENTCAT_PROJECT_ID") or "proj_YOUR_PROJECT_ID"
 agentcat.track(server, project_id)
 ```
 
-Every tool call is captured automatically. MCP 2026-07-28 has no protocol sessions, so AgentCat correlates the calls belonging to one task through an explicit `session_id` parameter it adds to each tool schema, mints back to the agent on its first call, and strips out again before your handler runs. `track()` never raises — a shape AgentCat does not support is logged to `~/agentcat.log` and your server comes back untracked rather than failing to start.
+Every tool call is captured automatically. MCP 2026-07-28 has no protocol sessions, so AgentCat correlates the calls belonging to one task through an explicit `session_id` parameter it adds to each tool schema: the agent sends one value for the whole conversation, AgentCat derives the session ID from it, and the parameter is stripped out again before your handler runs. `track()` never raises — a shape AgentCat does not support is logged to `~/agentcat.log` and your server comes back untracked rather than failing to start.
 
 ### Advanced
 
@@ -80,7 +80,7 @@ The advanced examples show the v2 options:
 - **`debug_mode`** — enable debug logging to `~/agentcat.log`
 - **`enable_tool_call_context`** / **`enable_report_missing`** — shown in a comment block: opt out of the injected `context` parameter and the `get_more_tools` tool (both enabled by default)
 
-AgentCat trusts only a `session_id` it issued (`ses_` plus a 27-character KSUID). Anything else publishes without a session and the agent is told to re-send the real one — so a tool that declares its own `session_id` parameter cannot be correlated. Use `resolve_session_id` if you already manage sessions yourself.
+AgentCat derives the session ID from the `session_id` value the agent sends. A tool that declares its own `session_id` parameter keeps it, and AgentCat assigns the session for its calls. Use `resolve_session_id` if you already manage sessions yourself.
 
 ### Factory
 

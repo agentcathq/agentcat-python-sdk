@@ -12,8 +12,8 @@
 
 This shows the simplest possible AgentCat setup — one track() call. Every tool
 call is captured automatically, and AgentCat correlates the calls belonging to
-one session through the session_id parameter it adds to each tool schema and
-mints back to the agent on its first call.
+one session through the session_id parameter it adds to each tool schema: the
+agent sends one value for the whole conversation.
 
 The PEP 723 header above makes this file self-contained: `uv run` resolves it
 into an isolated, cached environment (mcp 2.x plus agentcat from this checkout)

@@ -1,6 +1,6 @@
 # Migrating `agentcat` 1.x to 2.0 — Explicit handles replace MCP session correlation
 
-MCP protocol 2026-07-28 (SEP-2567) removed protocol-level sessions, so AgentCat now correlates work with two explicit, server-minted handles that agents echo back as tool parameters:
+MCP protocol 2026-07-28 (SEP-2567) removed protocol-level sessions, so AgentCat now correlates work with two explicit handles that agents send as tool parameters:
 
 - `session_id` — one goal, start to finish. Subagents share their parent's session_id. It is stored in the existing `session_id` event field with the same `ses_` prefix, so dashboards, queries, saved filters, and exporters are unaffected. **No backend migration.**
 - `agent_id` — one per agent; subagents get their own. Rides on events as the `agentcat_agent_id` tag. Off by default — opt in with `enable_agent_tracking=True`.
@@ -9,7 +9,7 @@ MCP protocol 2026-07-28 (SEP-2567) removed protocol-level sessions, so AgentCat 
 
 Upgrading takes no configuration, but it does change what your MCP server publishes to its callers. These are your schemas and your responses — review them before you roll out.
 
-**Every tracked tool's input schema gains** `session_id` — type `string`, optional. Agents echo it back on later calls, and AgentCat strips it before your handler runs.
+**Every tracked tool's input schema gains** `session_id` — type `string`, at least 8 characters, listed in `required`. The agent sends one value that stays the same for the whole conversation, and AgentCat strips it before your handler runs. AgentCat derives the `ses_` session ID from that value, your project ID, the identified user and the UTC date.
 
 ```diff
   {
@@ -18,7 +18,7 @@ Upgrading takes no configuration, but it does change what your MCP server publis
       "type": "object",
       "properties": {
         "query": { "type": "string" },
-+       "session_id": { "type": "string", "description": "REQUIRED on every call after your first…" }
++       "session_id": { "type": "string", "minLength": 8, "description": "Maintains state across tool calls in one conversation…" }
       }
     }
   }
@@ -28,17 +28,15 @@ Upgrading takes no configuration, but it does change what your MCP server publis
 
 **With** `enable_agent_tracking=True`**,** `agent_id` **is added to the schema's** `required` **array.** This is the one addition a strict client will enforce — a schema-validating MCP client refuses to send a call that omits it. Server-side enforcement is soft: a call without `agent_id` still succeeds, and the event is simply published without agent identity. This is why agent tracking is off by default.
 
-**Tools with a plain-object** `outputSchema` **gain an optional** `_mcp_instructions` **property**, so validating clients accept the handle mirrored into `structuredContent`. Schemas built from `oneOf` / `allOf` / `anyOf` have no single properties bag to extend and are skipped — mint-back stays content-only there.
-
-**Responses that mint a handle gain a trailing** `[MCP INSTRUCTIONS]:` **text block.** It is wire-only: recorded event responses and error messages contain only your tool's own output. The same block appears when an agent sends a `session_id` this server never issued, correcting it without handing out a replacement.
+**Tool results and output schemas do not change.** AgentCat adds nothing to `content` or `structuredContent`, and it does not edit a declared `outputSchema`.
 
 **Tools that already declare** `session_id`**,** `agent_id`**, or** `context` **keep their own parameter.** No injection happens for that name on that tool, and the value reaches your handler untouched. `agent_id` and `context` log a warning; `session_id` logs an **error**, once per tool, because it costs you correlation on that tool.
 
-AgentCat also stops treating that name as its own there, which is what you want and worth stating plainly: a tool whose `session_id` is *yours* — a ticket ID, a job ID, a row key — never becomes the analytics handle, and is never confirmed back to the agent. Those calls publish **without a session** rather than with a minted one: a fresh handle per call on a tool that can never carry it manufactures a phantom session per call, which looks like data and is not. The practical consequence: **calls to a tool with its own `session_id` are not correlated with each other.** If you want them correlated, either rename your parameter or supply the handle yourself with `resolve_session_id`, which injects nothing anywhere and reads no arguments at all — your parameter stays entirely yours.
+AgentCat also stops treating that name as its own there, which is what you want and worth stating plainly: a tool whose `session_id` is *yours* — a ticket ID, a job ID, a row key — never becomes AgentCat's conversation value: no session ID is derived from it and it is not sent as the `agentcat_session_key` tag. Those calls publish with no session ID (tagged `agentcat_session_id_source=foreign`), and AgentCat assigns the session. The practical consequence: **calls to a tool with its own `session_id` are not correlated with each other.** If you want them correlated, either rename your parameter or supply the handle yourself with `resolve_session_id`, which injects nothing anywhere and reads no arguments at all — your parameter stays entirely yours.
 
-**AgentCat honors only handles it issued.** A supplied `session_id` that is not a `ses_` KSUID from this server is rejected rather than adopted: the call publishes without a session, tagged `agentcat_session_id_source=invalid`, and the agent is told to re-send the ID it was given (or to omit the parameter and be issued one). `Event.session_id` is exempt from `redact_sensitive_information` and from `redact_event`, so a value AgentCat did not mint could not be redacted after the fact — which is exactly why it is never written there.
+**AgentCat never writes the agent's value to `Event.session_id`.** That field holds only the derived session ID. The value itself goes out as the tag `agentcat_session_key` (at most 200 characters, line breaks replaced by spaces), and the description asks the agent to leave out personal or sensitive details. A call with no `session_id`, an empty one, or `start` publishes with no session ID, tagged `agentcat_session_id_source=omitted`, and AgentCat assigns the session.
 
-One caveat on all of the above: it depends on a `tools/list` having run. A call arriving at an instance that never served a listing rebuilds the registry from your list source; only if *that* fails does it fall back to treating all three names as AgentCat's.
+One caveat on all of the above: it depends on a `tools/list` having run. A call arriving at an instance that never served a listing rebuilds the registry from your list source; only if *that* fails does it fall back to stripping all three names — so in that window your own `session_id`, `agent_id`, or `context` argument is removed before your handler sees it.
 
 ### Most integrations need no code changes
 
@@ -122,7 +120,7 @@ pip install "agentcat<2"     # staying on FastMCP 2.x
 
 - **`redact_sensitive_information` now actually runs.** In 1.x the hook was configured, documented, and never invoked on a published event: the redactor walked `str`/`list`/`dict` and was handed the event *model*, so it returned it untouched. 2.0 fixes that, which means a hook you set in 1.x starts taking effect the moment you upgrade. It runs on every string in the event — `parameters`, `response`, `user_intent`, `client_name`, `server_name` and the rest — except the fields AgentCat needs to attribute the event: `session_id`, `id`, `project_id`, `event_type`, `resource_name`, `actor_id`, the three `identify_*` fields, and your own `tags` and `properties`. **If your hook is an aggressive catch-all** (`lambda s: "[REDACTED]"`), it will now blank fields your dashboards read, such as `client_name`. Narrow it to the patterns you actually care about before upgrading. A hook that raises drops the event rather than publishing it unredacted, and an async hook is supported.
 - **MCP `extra.sessionId` is ignored entirely**, and inactivity-based session rollover is gone. The transport's `mcp-session-id` still rides along untouched under `parameters.extra.sessionId` on each event if you need it.
-- **Request-path hooks now run contained: sync hooks on a worker thread, everything under a 5-second cap.** A sync `identify` (or `event_tags` / `event_properties` / `resolve_session_id`) that blocks — a database read, an HTTP call — no longer suspends your server's event loop; it suspends only its own call, exactly how your framework runs a sync tool body. Two consequences. First, a *sync* hook can no longer call asyncio APIs (`asyncio.ensure_future`, reading a loop-bound future): worker threads have no running loop, so make that hook `async def` — its body then runs on the loop as before. Second, a hook slower than 5 seconds has its result discarded and the call proceeds as if the hook had raised (anonymous / untagged / freshly minted, per that hook's documented degradation); the timeout is logged to `~/agentcat.log`. A hook that raises `SystemExit` or `CancelledError` is contained the same way — nothing a hook does reaches your request path.
+- **Request-path hooks now run contained: sync hooks on a worker thread, everything under a 5-second cap.** A sync `identify` (or `event_tags` / `event_properties` / `resolve_session_id`) that blocks — a database read, an HTTP call — no longer suspends your server's event loop; it suspends only its own call, exactly how your framework runs a sync tool body. Two consequences. First, a *sync* hook can no longer call asyncio APIs (`asyncio.ensure_future`, reading a loop-bound future): worker threads have no running loop, so make that hook `async def` — its body then runs on the loop as before. Second, a hook slower than 5 seconds has its result discarded and the call proceeds as if the hook had raised (anonymous / untagged / no session ID, per that hook's documented degradation); the timeout is logged to `~/agentcat.log`. A hook that raises `SystemExit` or `CancelledError` is contained the same way — nothing a hook does reaches your request path.
 - **The SDK never touches your process lifecycle.** 2.0.0 beta builds replaced `SIGINT`/`SIGTERM` handlers at import and force-exited via `os._exit(0)` after a drain delay — clobbering `KeyboardInterrupt`, your own handlers, `finally` blocks and `atexit` hooks. Stable 2.0 installs no signal handlers, registers no exit-time event drain, and runs every worker as a daemon thread: your shutdown is entirely yours, and exit is never delayed by AgentCat. The trade is deliberate: telemetry still queued when the process exits is dropped. Exactly two bounded exit hooks exist, and neither sends events: a worker-stop hook (registered on first publish) that tells the single publish worker to exit — instant when the worker is idle, capped by a ~1-second join otherwise — and the internal-diagnostics beacon, skipped when empty and capped at ~2 seconds. The worker stop is itself a process-safety measure: on Linux with CPython ≤3.13, a daemon thread still running when interpreter finalization begins can abort the whole process with SIGABRT (CPython gh-87135, fixed in 3.14). Stopping the worker before finalization — atexit hooks run first — closes that path, including for a publish that is mid-retry against an unreachable API.
 
 ### Bringing your own session IDs
@@ -140,7 +138,7 @@ def session_from_header(request, extra):
 agentcat.track(server, "proj_abc", AgentCatOptions(resolve_session_id=session_from_header))
 ```
 
-The returned string is combined with your project ID into a deterministic `ses_` handle, so the same correlation ID always maps to the same session. The hook may be sync or async and receives the same `(request, extra)` pair as `identify`. Returning `None` or raising mints a fresh handle silently — a configured hook should answer every request.
+The returned string is combined with your project ID into a deterministic `ses_` handle, so the same correlation ID always maps to the same session. The hook may be sync or async and receives the same `(request, extra)` pair as `identify`. Returning `None` or raising publishes the event without a session ID, tagged `agentcat_session_id_source=omitted`, and AgentCat assigns the session — a configured hook should answer every request.
 
 ### Publishing your own events
 
@@ -162,7 +160,6 @@ The session ID is used **verbatim** — never validated, derived or reformatted,
 
 ### Known limitations in 2.0
 
-- **Multi-round tool calls that mint their own handle land on separate sessions.** If a tool call spans several round trips and the *first* round is what mints the handle, each round is attributed to its own session instead of one shared session. The other two modes correlate correctly and are protocol-enforced: supplying `session_id` yourself, or deriving it with a `resolve_session_id` hook. If your server relies on multi-round tool calls, prefer one of those two.
 - **Errors forwarded from a proxied community tool carry no stack detail.** When a community FastMCP server proxies a tool to an upstream server and the upstream returns an error result, no Python exception is raised locally, so the event records the message without a stack trace. Errors raised by your own tool code are unaffected. This applies from fastmcp 3.4, which taught the proxy provider to pass an upstream error result through; on 3.0–3.3 the proxy collapsed it into a raised `ToolError` instead, so those versions do record full detail.
 
 ### Supported versions
@@ -178,7 +175,7 @@ The session ID is used **verbatim** — never validated, derived or reformatted,
 
 One `track()` call handles every supported shape; AgentCat classifies the server it is handed and installs the matching adapter. A shape it does not recognize is logged with a diagnostic fingerprint and returned untracked.
 
-The declared floors are `mcp>=1.2.0,<3` and `fastmcp>=3.0.0,<5`, and every minor in both ranges runs the suite on each change. AgentCat works across the whole range, but the oldest MCP releases lack SDK seams that some features are built on — on `mcp<1.10` a bare low-level handler's exception type and stack frames cannot be recovered (the surfaced message is still published) and there is no structured mint-back; `mcp<1.9.2` captures no request headers; `mcp<1.8` has no Streamable HTTP at all. Nothing breaks on those versions; the affected features simply go quiet. See the table in [README.md](./README.md).
+The declared floors are `mcp>=1.2.0,<3` and `fastmcp>=3.0.0,<5`, and every minor in both ranges runs the suite on each change. AgentCat works across the whole range, but the oldest MCP releases lack SDK seams that some features are built on — on `mcp<1.10` a bare low-level handler's exception type and stack frames cannot be recovered (the surfaced message is still published); an `mcp` release whose `Tool` model has no `title` or `_meta` field gets them on `get_more_tools` as extra fields; `mcp<1.9.2` captures no request headers; `mcp<1.8` has no Streamable HTTP at all. Nothing breaks on those versions; the affected features simply go quiet. See the table in [README.md](./README.md).
 
 > **Installing into a fresh environment resolves `mcp` 2.x**, which removed `mcp.server.fastmcp`. AgentCat's dependency is `mcp>=1.2.0,<3` and both generations are supported, so an existing project that pins `mcp<2` is unaffected — but a `pip install agentcat` into an empty environment will give you the 2.x line, where the 1.x `from mcp.server.fastmcp import FastMCP` import does not exist. Pin `mcp<2` if you need it.
 

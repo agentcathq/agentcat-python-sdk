@@ -7,6 +7,52 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Sessions now take one step, and AgentCat no longer changes your tool results.
+
+### Behavior changes
+
+- **Sessions take one step.** The agent sends one `session_id` value for the whole
+  conversation. The SDK derives the `ses_` session ID from that value, your project ID, the
+  identified user (when `identify` resolves one) and the UTC date. The agent no longer
+  sends `start` and waits for an issued ID.
+- **Tool results are unchanged.** The SDK adds nothing to `content` or `structuredContent`
+  and does not edit a declared `outputSchema`. The `[session_id issued …]` text block and
+  the `mcp_session` field are gone.
+- A call with no usable `session_id` publishes its event without a session ID, and AgentCat
+  assigns the session. The SDK no longer creates a random session ID.
+- The same applies when `resolve_session_id` returns nothing.
+- The injected `session_id` input has `minLength: 8` and no `pattern`.
+- New event tags: `agentcat_session_version` and `agentcat_session_key`. The tag
+  `agentcat_session_id_source` is now `supplied`, `omitted`, `hook` or `foreign`.
+
+### Added
+
+- `get_more_tools` has a `title`.
+- The `get_more_tools_security_schemes` option sets `_meta.securitySchemes` on
+  `get_more_tools`. Submitting your server for an app directory review? Set
+  `get_more_tools_security_schemes` so that `get_more_tools` declares the same sign-in as
+  your other tools. Without the option, the SDK copies the schemes when all of your tools
+  declare the same ones. The `ToolSecurityScheme` type describes one scheme.
+
+### Changed
+
+- The descriptions of the injected inputs and of `get_more_tools` have new text.
+
+### Removed
+
+- The session helpers and constants in `agentcat.modules.handles` and
+  `agentcat.modules.constants` that the old session flow used: `MCP_SESSION_KEY`,
+  `SESSION_ID_PARAM_PATTERN`, the `MINT_BACK_*` texts, `mint_back_session_line`,
+  `is_valid_session_id`, `new_session_id`, `build_mint_back_text` and
+  `build_structured_mint_back`. Code that imported them must change.
+
+### Migration
+
+- If your code or tests read `mcp_session` or the issued-ID text block from a result,
+  remove that code.
+- If your tests compare tool input schemas or descriptions, update them.
+- A conversation that crosses UTC midnight becomes two sessions.
+
 ## [2.2.1] - 2026-11-26
 
 ### Security
