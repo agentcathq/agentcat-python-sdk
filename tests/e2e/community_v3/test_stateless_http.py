@@ -20,6 +20,8 @@ import time
 
 import pytest
 
+from agentcat.modules.handles import derive_conversation_session_id
+
 pytestmark = pytest.mark.e2e
 
 # Read by this tree's conftest: the app really is served statelessly, so the
@@ -30,22 +32,26 @@ STATELESS_HTTP = True
 @pytest.mark.asyncio
 async def test_every_call_carries_a_task_handle(v3_http_server, capture_queue):
     """Handles are resolved per request from the arguments, so nothing is held
-    server-side: session_id carries the task, minted or echoed."""
+    server-side: the same session_id value keys every call to one session."""
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
 
     url, _ = v3_http_server
     async with Client(StreamableHttpTransport(url)) as client:
-        first = await client.call_tool("add_todo", {"text": "s", "context": "x"})
-        text = "".join(c.text for c in first.content if hasattr(c, "text"))
-        minted = text.split("session_id: ")[1].split("\n")[0]
-
-        await client.call_tool("add_todo", {"text": "s2", "session_id": minted})
+        await client.call_tool(
+            "add_todo", {"text": "s", "session_id": "stateless-task", "context": "x"}
+        )
+        await client.call_tool(
+            "add_todo", {"text": "s2", "session_id": "stateless-task"}
+        )
 
     time.sleep(0.5)
     call_events = [e for e in capture_queue if e.event_type == "mcp:tools/call"]
     assert len(call_events) == 2
-    assert [e.session_id for e in call_events] == [minted, minted]
+    expected = derive_conversation_session_id(
+        "stateless-task", "test_project", None, call_events[0].timestamp
+    )
+    assert [e.session_id for e in call_events] == [expected, expected]
 
 
 @pytest.mark.asyncio

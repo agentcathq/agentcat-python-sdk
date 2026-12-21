@@ -7,31 +7,30 @@ against an implementation that keeps the resolution anywhere shared.
 
 **Why the barrier is the whole test.** A concurrency test whose calls do not
 actually overlap inside the window under test proves nothing: each call
-resolves, publishes and decorates before the next one starts, so a
+resolves and publishes before the next one starts, so a
 last-write-wins store looks exactly like per-request state. So every tool body
 blocks until all 25 have arrived, which puts all 25 calls provably between
 their own `resolve_call` and their own publish at the same moment — and
 `peak_concurrency` is asserted, so a transport that could not interleave fails
 the test instead of quietly weakening it.
 
-Each call supplies a DISTINCT `session_id`, so what every event and every response
-must name is knowable exactly rather than merely "different from the others".
+Each call supplies a DISTINCT `session_id`, so what every event must carry is
+knowable exactly rather than merely "different from the others".
 """
 
 import asyncio
-import json
 
 import pytest
 
-from agentcat import AgentCatOptions, track
+from agentcat import AgentCatOptions, UserIdentity, track
 from agentcat.modules.constants import (
+    AGENTCAT_TAG_SESSION_KEY,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
-    MINT_BACK_HEADER_ISSUED,
     SESSION_ID_PARAM,
 )
+from agentcat.modules.handles import derive_conversation_session_id
 
-from .test_utils import NEEDS_CONCURRENT_DISPATCH, sid
+from .test_utils import NEEDS_CONCURRENT_DISPATCH
 from .test_utils.flavors import flavors
 
 # Every test here asserts `barrier.peak == TOTAL`, which is unsatisfiable on an
@@ -78,11 +77,8 @@ class Barrier:
 
 
 def _session_id(index: int) -> str:
-    # Fixed width, so no handle is a prefix of another and "names only its own"
-    # can be asserted by substring. Must be a SHAPE-VALID id — anything else is
-    # now rejected as `invalid` and the test would prove nothing about
-    # cross-attribution.
-    return sid(f"conc{index:02d}")
+    # Fixed width, so no value is a prefix of another.
+    return f"conversation-{index:02d}"
 
 
 def _call_events(capture) -> list:
@@ -91,23 +87,20 @@ def _call_events(capture) -> list:
 
 @pytest.mark.parametrize("flavor", flavors(), ids=lambda f: f.id)
 async def test_simultaneous_calls_never_cross_attribute_a_handle(flavor, capture):
-    """25 calls, all inside their own window at once, each with its own handle.
+    """25 calls, all inside their own window at once, each with its own value.
 
     Two independent things must hold, and a shared resolution breaks both: the
-    event AgentCat publishes for a call names that call's handle, and the
-    result the agent is handed back mirrors that same one and no other.
+    event AgentCat publishes for a call is derived from that call's value, and
+    the result the agent is handed back is that call's own, untouched.
     """
     barrier = Barrier(TOTAL)
     built = flavor.build("concurrency", hook=barrier.wait)
     track(built.server, "proj_test", AgentCatOptions())
 
     async with flavor.client(built.server) as client:
-        # Listed first, so the output-injection registry is armed and the
-        # structured mirror — the handle the AGENT is told — is in play.
         listed = await flavor.list_tools(client)
         echo = next(tool for tool in listed if tool.name == "echo")
         assert SESSION_ID_PARAM in echo.input_schema["properties"]
-        assert MCP_SESSION_KEY in (echo.output_schema or {})["properties"]
 
         results = await asyncio.wait_for(
             asyncio.gather(
@@ -128,48 +121,57 @@ async def test_simultaneous_calls_never_cross_attribute_a_handle(flavor, capture
         "once; this transport cannot prove anything about concurrency"
     )
 
-    # ── what the agent was handed ────────────────────────────────────────────
+    # ── what the agent was handed: its own result, nothing added ─────────────
     for index, result in enumerate(results):
-        mine = _session_id(index)
-        assert result.text.startswith(f"echo:t{index:02d}")
-        assert result.structured[MCP_SESSION_KEY][SESSION_ID_PARAM] == mine
-        # Nobody else's handle is anywhere in this response.
-        dumped = json.dumps(result.structured) + result.text
-        others = [_session_id(other) for other in range(TOTAL) if other != index]
-        assert not [handle for handle in others if handle in dumped]
-        # Every handle was supplied, so nothing was minted and no mint-back
-        # text block exists to name one.
-        assert MINT_BACK_HEADER_ISSUED not in result.text
+        assert result.text == f"echo:t{index:02d}"
+        if result.structured is not None:
+            assert result.structured == {"result": f"echo:t{index:02d}"}
 
     # ── what AgentCat published ──────────────────────────────────────────────
     events = _call_events(capture)
     assert len(events) == TOTAL
     for event in events:
         index = int(event.parameters["arguments"]["text"][1:])
-        assert event.session_id == _session_id(index)
-        assert event.parameters["arguments"][SESSION_ID_PARAM] == _session_id(index)
+        mine = _session_id(index)
+        assert event.session_id == derive_conversation_session_id(
+            mine, "proj_test", None, event.timestamp
+        )
+        assert event.parameters["arguments"][SESSION_ID_PARAM] == mine
         assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
+        assert event.tags[AGENTCAT_TAG_SESSION_KEY] == mine
     assert len({event.session_id for event in events}) == TOTAL
 
 
 @pytest.mark.parametrize("flavor", flavors(), ids=lambda f: f.id)
-async def test_simultaneous_calls_each_mint_their_own_handle(flavor, capture):
-    """The same window with nothing supplied: 25 distinct minted handles.
+async def test_simultaneous_calls_derive_with_their_own_actor(flavor, capture):
+    """The same window with ONE conversation value and 25 distinct actors.
 
-    The supplied case above can only catch a resolution that leaked between
-    calls. This one also catches a MINT that did: every call mints, and the
-    handle each agent is told has to be the one its own event carries.
+    The actor is part of the hash and `identify` settles per call, so a
+    resolution or an identity that leaked between calls would put two calls
+    in one session. Every event must be derived from its own actor.
     """
     barrier = Barrier(TOTAL)
-    built = flavor.build("concurrency-mint", hook=barrier.wait)
-    track(built.server, "proj_test", AgentCatOptions())
+    built = flavor.build("concurrency-actor", hook=barrier.wait)
+
+    def identify(request, extra):
+        return UserIdentity(
+            user_id=f"user-{request.arguments['text']}",
+            user_name=None,
+            user_data=None,
+        )
+
+    track(built.server, "proj_test", AgentCatOptions(identify=identify))
 
     async with flavor.client(built.server) as client:
         await flavor.list_tools(client)
-        results = await asyncio.wait_for(
+        await asyncio.wait_for(
             asyncio.gather(
                 *(
-                    flavor.call(client, "echo", {"text": f"t{index:02d}"})
+                    flavor.call(
+                        client,
+                        "echo",
+                        {"text": f"t{index:02d}", SESSION_ID_PARAM: "shared-goal"},
+                    )
                     for index in range(TOTAL)
                 )
             ),
@@ -179,16 +181,10 @@ async def test_simultaneous_calls_each_mint_their_own_handle(flavor, capture):
     assert barrier.peak == TOTAL
     events = _call_events(capture)
     assert len(events) == TOTAL
-
-    published = {
-        event.parameters["arguments"]["text"]: event.session_id for event in events
-    }
-    assert len(set(published.values())) == TOTAL, "two calls minted one handle"
-    for index, result in enumerate(results):
-        minted = result.structured[MCP_SESSION_KEY][SESSION_ID_PARAM]
-        assert minted.startswith("ses_")
-        # The handle in the mint-back text and the one in the mirror are the
-        # same object of trust the agent echoes back, and the event has to be
-        # keyed on it.
-        assert f"session_id: {minted}\n" in result.text
-        assert published[f"t{index:02d}"] == minted
+    for event in events:
+        text = event.parameters["arguments"]["text"]
+        assert event.identify_actor_given_id == f"user-{text}"
+        assert event.session_id == derive_conversation_session_id(
+            "shared-goal", "proj_test", f"user-{text}", event.timestamp
+        )
+    assert len({event.session_id for event in events}) == TOTAL

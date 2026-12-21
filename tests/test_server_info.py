@@ -712,7 +712,7 @@ async def test_v2_reading_every_page_changes_nothing_a_call_relies_on(
     data = tracking_data(demo.server)
     during_the_call: list[Any] = []
     demo.hooks["a"] = lambda: during_the_call.append(
-        (dict(data.injected_params_registry), set(data.output_injection_registry))
+        dict(data.injected_params_registry)
     )
     settled_memory()
 
@@ -721,9 +721,7 @@ async def test_v2_reading_every_page_changes_nothing_a_call_relies_on(
         await settle()
         assert len(server_info_posts.bodies) == 1
         # The call path strips by what the first page gave it, as before.
-        assert during_the_call == [
-            (data.injected_params_registry, data.output_injection_registry)
-        ]
+        assert during_the_call == [data.injected_params_registry]
         assert "a:hi" in await call(client, "a")
 
 

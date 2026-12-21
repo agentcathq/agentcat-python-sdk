@@ -28,15 +28,12 @@ from agentcat.modules.constants import (
     AGENTCAT_TAG_AGENT_ID,
     AGENTCAT_TAG_AGENT_SOURCE,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
     SESSION_ID_PARAM,
 )
+from agentcat.modules.handles import derive_conversation_session_id
 
 pytestmark = pytest.mark.e2e
 
-MINT_BACK_HEADER = (
-    "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
-)
 AGENT = "opus-4.80-1m|claude-code|k3n9x"
 
 
@@ -60,8 +57,8 @@ async def test_the_agent_handle_survives_the_wire(v3_http_server, capture_queue)
     """Listing with agent tracking on: the schema the agent is handed.
 
     Property order is the contract (`modules/injection.py` §"Resulting property
-    order"), and both handles are required — `session_id` names `start` as its
-    explicit first-call value, and a call that omits either is still served.
+    order"), and both handles are required — and a call that omits either is
+    still served.
     """
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
@@ -78,8 +75,9 @@ async def test_the_agent_handle_survives_the_wire(v3_http_server, capture_queue)
     ]
     assert AGENT_ID_PARAM in add.inputSchema["required"]
     assert SESSION_ID_PARAM in add.inputSchema["required"]
-    assert "pattern" in add.inputSchema["properties"][SESSION_ID_PARAM]
-    assert MCP_SESSION_KEY in add.outputSchema["properties"]
+    assert add.inputSchema["properties"][SESSION_ID_PARAM]["minLength"] == 8
+    assert "pattern" not in add.inputSchema["properties"][SESSION_ID_PARAM]
+    assert "mcp_session" not in (add.outputSchema or {}).get("properties", {})
 
 
 @pytest.mark.asyncio
@@ -96,57 +94,49 @@ async def test_a_supplied_agent_handle_tags_the_event(v3_http_server, capture_qu
         )
         # The typed tool raises on any argument but `text`, so a surviving
         # handle fails here rather than passing silently.
-        text = _text(result)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        mirror = result.structured_content[MCP_SESSION_KEY]
-        assert mirror[SESSION_ID_PARAM] == minted
-        assert mirror[AGENT_ID_PARAM] == AGENT
+        # Nothing is echoed back: the result is the customer's own.
+        assert "[session_id" not in _text(result)
+        assert "mcp_session" not in (result.structured_content or {})
 
     time.sleep(0.5)
     event = _call_events(capture_queue)[-1]
     assert event.tags[AGENTCAT_TAG_AGENT_ID] == AGENT
     assert event.tags[AGENTCAT_TAG_AGENT_SOURCE] == "supplied"
-    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
     assert event.parameters["arguments"][AGENT_ID_PARAM] == AGENT
 
 
 @pytest.mark.asyncio
-async def test_both_handles_echo_across_calls(v3_http_server, capture_queue):
-    """The agent echoes session and agent handle together on the next call.
+async def test_both_handles_ride_every_call(v3_http_server, capture_queue):
+    """The agent sends the same session value and agent handle on each call.
 
-    The two are independent: the session is confirmed rather than re-minted,
-    while `agent_id` is `supplied` on both calls — the server never issues one,
-    so it has no `minted` state to pass through.
+    The two are independent: the session is derived from the value, while
+    `agent_id` is a tag that is `supplied` on both calls.
     """
     from fastmcp import Client
     from fastmcp.client.transports import StreamableHttpTransport
 
     url, _ = v3_http_server
     async with Client(StreamableHttpTransport(url)) as client:
-        first = await client.call_tool(
-            "add_todo",
-            {
-                "text": "one",
-                SESSION_ID_PARAM: "start",
-                AGENT_ID_PARAM: AGENT,
-                "context": "start",
-            },
-        )
-        minted = _text(first).split("session_id: ")[1].split("\n")[0]
-
-        second = await client.call_tool(
-            "add_todo",
-            {"text": "two", SESSION_ID_PARAM: minted, AGENT_ID_PARAM: AGENT},
-        )
-        assert MINT_BACK_HEADER not in _text(second)
-        assert second.structured_content[MCP_SESSION_KEY][AGENT_ID_PARAM] == AGENT
+        for text in ("one", "two"):
+            await client.call_tool(
+                "add_todo",
+                {
+                    "text": text,
+                    SESSION_ID_PARAM: "both-handles",
+                    AGENT_ID_PARAM: AGENT,
+                    "context": "why",
+                },
+            )
 
     time.sleep(0.5)
     events = _call_events(capture_queue)[-2:]
-    assert [e.session_id for e in events] == [minted, minted]
+    expected = derive_conversation_session_id(
+        "both-handles", "test_project", None, events[0].timestamp
+    )
+    assert [e.session_id for e in events] == [expected, expected]
     assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == [
-        "minted",
+        "supplied",
         "supplied",
     ]
     assert [e.tags[AGENTCAT_TAG_AGENT_ID] for e in events] == [AGENT, AGENT]
@@ -174,15 +164,15 @@ async def test_omitting_the_required_agent_handle_degrades_to_absence(
 
     url, _ = v3_http_server
     async with Client(StreamableHttpTransport(url)) as client:
-        result = await client.call_tool("add_todo", {"text": "no agent"})
-        assert MINT_BACK_HEADER in _text(result)
-        assert AGENT_ID_PARAM not in result.structured_content[MCP_SESSION_KEY]
+        await client.call_tool("add_todo", {"text": "no agent"})
 
     time.sleep(0.5)
     event = _call_events(capture_queue)[-1]
     assert AGENTCAT_TAG_AGENT_ID not in event.tags
     assert AGENTCAT_TAG_AGENT_SOURCE not in event.tags
-    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    # The session handle is omitted too: the backend assigns the session.
+    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
+    assert event.session_id is None
 
 
 @pytest.mark.asyncio
@@ -209,4 +199,4 @@ async def test_a_blank_agent_handle_is_a_miss_not_an_empty_tag(
     assert AGENTCAT_TAG_AGENT_ID not in event.tags
     assert AGENTCAT_TAG_AGENT_SOURCE not in event.tags
     # The session handle is unaffected: suppression is per handle.
-    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"

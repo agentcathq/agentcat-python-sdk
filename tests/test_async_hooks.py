@@ -231,8 +231,10 @@ async def test_a_failing_awaitable_degrades_and_names_the_await(
     assert event.identify_actor_given_id is None
     assert event.properties is None
     assert "lane" not in (event.tags or {})
-    # resolve_session_id degrades by minting, never by publishing sessionless.
-    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+    # resolve_session_id degrades to a sessionless event: the backend
+    # assigns the session.
+    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
+    assert event.session_id is None
 
     awaited = [ln for ln in log_sink if "could not be awaited" in ln]
     assert len(awaited) == 1, log_sink

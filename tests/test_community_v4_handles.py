@@ -35,13 +35,14 @@ from agentcat import AgentCatOptions, track
 from agentcat.modules.constants import (
     AGENTCAT_TAG_AGENT_ID,
     AGENTCAT_TAG_MRTR,
+    AGENTCAT_TAG_SESSION_KEY,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
     SESSION_ID_PARAM,
 )
 from agentcat.modules.detection import ServerFlavor, detect_server
+from agentcat.modules.handles import derive_conversation_session_id
+from agentcat.modules.tools import REPORT_MISSING_RESPONSE_TEXT
 
-from .test_utils import sid
 from .test_utils.community_client import (
     HAS_COMMUNITY_CLIENT,
     create_community_test_client,
@@ -60,7 +61,10 @@ pytestmark = pytest.mark.skipif(
     reason="Community FastMCP not available",
 )
 
-MINT_BACK_HEADER = "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
+
+
+def _derived(value: str, event) -> str:
+    return derive_conversation_session_id(value, "proj_test", None, event.timestamp)
 
 
 @pytest.fixture(autouse=True)
@@ -173,7 +177,7 @@ async def test_retracking_updates_options_without_stacking_a_middleware(capture)
             "add_todo",
             {
                 "text": "retracked",
-                SESSION_ID_PARAM: sid("retrack"),
+                SESSION_ID_PARAM: "retrack-conversation",
                 "agent_id": "o|cc|k3n9x",
             },
         )
@@ -181,7 +185,7 @@ async def test_retracking_updates_options_without_stacking_a_middleware(capture)
 
     events = _call_events(capture)
     assert len(events) == 1, "a stacked middleware published the call twice"
-    assert events[0].session_id == sid("retrack")
+    assert events[0].session_id == _derived("retrack-conversation", events[0])
     assert events[0].tags[AGENTCAT_TAG_AGENT_ID] == "o|cc|k3n9x"
 
 
@@ -210,7 +214,6 @@ async def test_options_are_read_per_request_not_captured_at_install(capture):
             get_server_tracking_data(server),
             options=AgentCatOptions(enable_agent_tracking=True),
             injected_params_registry=None,
-            output_injection_registry=None,
         ),
     )
 
@@ -256,7 +259,7 @@ async def test_tracing_disabled_strips_but_publishes_nothing(capture):
 
     assert result.is_error is False, _text(result)
     assert seen == {"text": "quiet"}
-    assert MINT_BACK_HEADER not in _text(result)
+    assert _text(result) == "probe:quiet"
     assert capture == []
 
 
@@ -290,7 +293,7 @@ async def test_resolution_failure_degrades_to_an_untraced_call(capture, monkeypa
         await client.list_tools()
         result = await client.call_tool(
             "probe",
-            {"text": "degraded", "context": "why", SESSION_ID_PARAM: sid("x")},
+            {"text": "degraded", "context": "why", SESSION_ID_PARAM: "degraded-call"},
         )
 
     assert result.is_error is False, _text(result)
@@ -299,7 +302,7 @@ async def test_resolution_failure_degrades_to_an_untraced_call(capture, monkeypa
     assert capture == []
 
 
-# ── injection, mint-back and echo ───────────────────────────────────────────
+# ── injection and strip ─────────────────────────────────────────────────────
 
 
 async def test_prompted_mode_end_to_end(capture):
@@ -311,10 +314,11 @@ async def test_prompted_mode_end_to_end(capture):
         add = _named(listed, "add_todo")
         tail = list(add.input_schema["properties"])[-2:]
         assert tail == [SESSION_ID_PARAM, "context"]
-        # Required, with the start|ses_ value contract as its pattern.
+        # Required, at least 8 characters, and no pattern: any value works.
         assert SESSION_ID_PARAM in add.input_schema["required"]
-        assert "pattern" in add.input_schema["properties"][SESSION_ID_PARAM]
-        assert MCP_SESSION_KEY in add.output_schema["properties"]
+        assert add.input_schema["properties"][SESSION_ID_PARAM]["minLength"] == 8
+        assert "pattern" not in add.input_schema["properties"][SESSION_ID_PARAM]
+        assert "mcp_session" not in (add.output_schema or {}).get("properties", {})
         assert any(t.name == "get_more_tools" for t in listed)
 
         r1 = await client.call_tool(
@@ -325,29 +329,28 @@ async def test_prompted_mode_end_to_end(capture):
                 "context": "tracking the user's work",
             },
         )
-        text = _text(r1)
-        assert MINT_BACK_HEADER in text
-        minted = text.split("session_id: ")[1].split("\n")[0]
-        assert minted.startswith("ses_")
-        assert r1.structured_content[MCP_SESSION_KEY]["session_id"] == minted
+        assert "[session_id" not in _text(r1)
+        assert "mcp_session" not in (r1.structured_content or {})
 
-        r2 = await client.call_tool(
-            "add_todo", {"text": "again", SESSION_ID_PARAM: minted}
+        await client.call_tool(
+            "add_todo", {"text": "again", SESSION_ID_PARAM: "track-the-work"}
         )
-        assert MINT_BACK_HEADER not in _text(r2)
 
     # v2 publishes tools/call and nothing else.
     assert {e.event_type for e in capture} == {"mcp:tools/call"}
     events = _call_events(capture)
-    assert [e.session_id for e in events] == [minted, minted]
+    # `start` is no value: the backend assigns that call's session.
+    assert events[0].session_id is None
+    assert events[1].session_id == _derived("track-the-work", events[1])
     assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == [
-        "minted",
+        "omitted",
         "supplied",
     ]
+    assert events[1].tags[AGENTCAT_TAG_SESSION_KEY] == "track-the-work"
     # The event records the call as the agent made it: raw arguments, and the
     # customer's own undecorated result.
     assert events[0].parameters["arguments"]["context"]
-    assert MINT_BACK_HEADER not in str(events[0].response)
+    assert "[session_id" not in str(events[0].response)
 
 
 async def test_handler_sees_stripped_args(capture):
@@ -366,12 +369,13 @@ async def test_handler_sees_stripped_args(capture):
     async with create_community_test_client(server) as client:
         result = await client.call_tool(
             "probe",
-            {"text": "payload", SESSION_ID_PARAM: sid("supplied"), "context": "why"},
+            {"text": "payload", SESSION_ID_PARAM: "payload-call", "context": "why"},
         )
 
     assert result.is_error is False, _text(result)
     assert seen == {"text": "payload"}
-    assert _call_events(capture)[0].session_id == sid("supplied")
+    event = _call_events(capture)[0]
+    assert event.session_id == _derived("payload-call", event)
 
 
 # ── multi round-trip tool calls (SEP-2322) ─────────────────────────────────
@@ -423,15 +427,12 @@ async def test_strip_preserves_the_mrtr_continuation_envelope(capture):
     assert _call_events(capture)[0].tags[AGENTCAT_TAG_MRTR] == "continuation"
 
 
-async def test_input_required_round_is_tagged_but_never_decorated(capture):
+async def test_input_required_round_is_tagged_and_left_alone(capture):
     """`InputRequiredToolResult` is FastMCP 4's real ask-for-input result.
 
-    It is not the completing round, so it carries no mint-back — and it must
-    come back as the very object the layer below produced. Its own docstring
-    warns that `content` / `structured_content` carry nothing on this subclass,
-    so a decorated copy would write a mint-back where the wire handler never
-    looks; identity is the assertion because it is the only one that fails for
-    a copy that happens to look right.
+    It must come back as the very object the layer below produced: identity is
+    the assertion because it is the only one that fails for a copy that
+    happens to look right.
     """
     from fastmcp.server.middleware import MiddlewareContext
 
@@ -462,7 +463,7 @@ async def test_input_required_round_is_tagged_but_never_decorated(capture):
     assert result is ask, "the intermediate round was copied or decorated"
     event = _call_events(capture)[0]
     assert event.tags[AGENTCAT_TAG_MRTR] == "input_required"
-    assert event.session_id.startswith("ses_")
+    assert event.session_id is None
 
 
 def _input_required_result(state: str):
@@ -474,9 +475,8 @@ def _input_required_result(state: str):
 async def test_a_real_client_drives_a_full_input_required_round_trip(capture):
     """Round one asks for state, round two completes — over a real client.
 
-    Only the completing round is decorated, and only it may carry the
-    mint-back: an agent that echoed a `session_id` off an intermediate round would
-    be echoing one the server never issued.
+    Both rounds publish, and the completing result reaches the agent exactly
+    as the tool built it.
     """
     rounds: list[str] = []
     server = _new_server("mrtr-e2e")
@@ -495,8 +495,7 @@ async def test_a_real_client_drives_a_full_input_required_round_trip(capture):
         result = await client.call_tool("guarded", {"text": "hello"})
 
     assert rounds == ["hello", "hello"]
-    assert "completed: hello" in _text(result)
-    assert MINT_BACK_HEADER in _text(result)
+    assert _text(result) == "completed: hello"
 
     events = _call_events(capture)
     assert len(events) == 2
@@ -506,24 +505,18 @@ async def test_a_real_client_drives_a_full_input_required_round_trip(capture):
     # SEP-2322 driver retries it after a backoff with nothing else. It is still
     # a continuation, and keying the tag on `inputResponses` alone missed it.
     assert events[1].tags[AGENTCAT_TAG_MRTR] == "continuation"
-    # The completing round is the one that mints, and its handle is the one the
-    # agent was handed.
-    minted = _text(result).split("session_id: ")[1].split("\n")[0]
-    assert events[1].session_id == minted
+    # No value was sent: the backend assigns the session for both rounds.
+    assert [e.session_id for e in events] == [None, None]
 
 
 async def test_a_supplied_session_id_correlates_every_mrtr_round(capture):
-    """The handle the agent supplied rides every round of the conversation.
+    """The value the agent supplied rides every round of the conversation.
 
     The SEP-2322 driver replays the ORIGINAL arguments verbatim on each retry
     (`mcp/client/_input_required.py`, reached through
     `fastmcp/client/mixins/tools.py`), so a `session_id` supplied on round one is
-    on the wire for round two as well. This is the correlation changelog §6.4
-    promises; the minted-first-call case is the only one that fragments, and
-    every fix for it is either server-side state, which design §13 forbids, or
-    a rewrite of the customer's own `requestState` — that one IS stateless and
-    does work, but design §12 forbids altering what a customer's tool produced
-    (see task 13.6's report §5).
+    on the wire for round two as well, and both rounds derive one session.
+    This is the correlation changelog §6.4 promises.
     """
     rounds: list[str] = []
     server = _new_server("mrtr-supplied")
@@ -540,13 +533,17 @@ async def test_a_supplied_session_id_correlates_every_mrtr_round(capture):
 
     async with create_community_test_client(server) as client:
         await client.call_tool(
-            "guarded", {"text": "hello", SESSION_ID_PARAM: sid("supplied")}
+            "guarded", {"text": "hello", SESSION_ID_PARAM: "mrtr-conversation"}
         )
 
     # The injected parameter never reached the tool, on either round.
     assert rounds == ["hello", "hello"]
     events = _call_events(capture)
-    assert [e.session_id for e in events] == [sid("supplied"), sid("supplied")]
+    assert [e.session_id for e in events] == [
+        _derived("mrtr-conversation", events[0]),
+        _derived("mrtr-conversation", events[1]),
+    ]
+    assert events[0].session_id == events[1].session_id
     assert [e.tags[AGENTCAT_TAG_SESSION_SOURCE] for e in events] == [
         "supplied",
         "supplied",
@@ -563,10 +560,6 @@ async def test_hook_mode_correlates_every_mrtr_round(capture):
     The hook runs per request against that round's own message/extra, and every
     round of one conversation is the same tool call on the same connection — so
     anything a hook keys on returns the same value and derives the same task.
-    With `supplied` (above) that leaves prompted-mode MINTING as the only
-    resolution mode an MRTR conversation fragments under, on BOTH modern eras.
-    That claim is load-bearing input to the design question task 13.6 raised,
-    so it is pinned on each era rather than inferred from the shared engine.
     """
     from agentcat.modules.handles import derive_session_id
 
@@ -606,11 +599,10 @@ async def test_agentcat_is_outermost_of_the_response_cache(capture):
     """Index 0 is load-bearing, and `ResponseCachingMiddleware` is what proves it.
 
     Below us, the cache keys on the STRIPPED arguments and stores the
-    customer's own result, so every call still reaches AgentCat: two identical
-    calls publish two events and mint two different handles. Above us it would
-    key on the raw arguments and cache OUR decorated result — the second agent
-    would be handed the first agent's `session_id` and its call would never be
-    recorded at all.
+    customer's own result, so every call still reaches AgentCat: two calls
+    that differ only in their `session_id` publish two events, each in its own
+    session. Above us the second call could be served from the cache and
+    never be recorded at all.
     """
     from fastmcp.server.middleware import Middleware
     from fastmcp.server.middleware.caching import ResponseCachingMiddleware
@@ -642,8 +634,11 @@ async def test_agentcat_is_outermost_of_the_response_cache(capture):
         first = _named(await client.list_tools(), "add_todo")
         second = _named(await client.list_tools(), "add_todo")
 
-        r1 = await client.call_tool("add_todo", {"text": "same", "context": "why"})
-        r2 = await client.call_tool("add_todo", {"text": "same", "context": "why"})
+        for conversation in ("conversation-a", "conversation-b"):
+            await client.call_tool(
+                "add_todo",
+                {"text": "same", "context": "why", SESSION_ID_PARAM: conversation},
+            )
 
     # The listing below us was served from the cache the second time, and the
     # injection still reached the agent on both.
@@ -656,9 +651,11 @@ async def test_agentcat_is_outermost_of_the_response_cache(capture):
     # The cache below us never saw an injected argument...
     assert below["arguments"] == [{"text": "same"}]
     # ...and its hit did not swallow the second call.
-    minted = [_text(r).split("session_id: ")[1].split("\n")[0] for r in (r1, r2)]
-    assert minted[0] != minted[1]
-    assert [e.session_id for e in _call_events(capture)] == minted
+    events = _call_events(capture)
+    assert [e.session_id for e in events] == [
+        _derived("conversation-a", events[0]),
+        _derived("conversation-b", events[1]),
+    ]
 
 
 async def test_get_more_tools_survives_the_default_dereference_middleware(capture):
@@ -688,7 +685,7 @@ async def test_get_more_tools_survives_the_default_dereference_middleware(captur
         assert listed == ["get_more_tools", "with_refs"]
 
         result = await client.call_tool("get_more_tools", {"context": "why"})
-        assert "Unfortunately" in _text(result)
+        assert _text(result) == REPORT_MISSING_RESPONSE_TEXT
 
         assert sorted(t.name for t in await client.list_tools()) == listed
 
@@ -749,7 +746,7 @@ async def test_a_middleware_that_rebuilds_tools_does_not_lose_get_more_tools(cap
         # The listing advertised it, so it has to answer — and the answer is
         # ours, from the provider, because ours is still registered.
         result = await client.call_tool("get_more_tools", {"context": "why"})
-        assert "Unfortunately" in _text(result)
+        assert _text(result) == REPORT_MISSING_RESPONSE_TEXT
 
     names = [t.name for t in await server.list_tools(run_middleware=False)]
     assert "get_more_tools" in names, "ours was un-registered on a false positive"
@@ -832,16 +829,16 @@ async def test_openapi_generated_tools_are_still_injectable(capture):
 
         await client.call_tool(
             "get_severity",
-            {"id": "42", "context": "an outage", SESSION_ID_PARAM: sid("openapi")},
+            {"id": "42", "context": "an outage", SESSION_ID_PARAM: "openapi-call"},
         )
 
     event = _call_events(capture)[-1]
     assert event.resource_name == "get_severity"
-    assert event.session_id == sid("openapi")
+    assert event.session_id == _derived("openapi-call", event)
     assert event.user_intent == "an outage"
     # Neither injected parameter may reach the customer's own backend.
     assert requests
-    assert not any(sid("openapi") in str(r.url) for r in requests)
+    assert not any("openapi-call" in str(r.url) for r in requests)
     assert not any("an outage" in str(r.url) for r in requests)
 
     # ...and the server's own cached tools are never mutated.

@@ -215,7 +215,7 @@ class TestFastMCPIntegration:
         # last, outside the customer's 50-tag budget.
         assert event.tags["env"] == "test"
         assert "bad!" not in event.tags
-        assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+        assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
         assert event.properties == {"flag": True, "build": "abc"}
 
     @pytest.mark.asyncio
@@ -239,7 +239,10 @@ class TestFastMCPIntegration:
         assert tool_events
         # Both callbacks blew up: nothing customer-supplied lands, and only the
         # SDK's own tags remain.
-        assert tool_events[0].tags == {AGENTCAT_TAG_SESSION_SOURCE: "minted"}
+        assert tool_events[0].tags == {
+            AGENTCAT_TAG_SESSION_SOURCE: "omitted",
+            "agentcat_session_version": "2",
+        }
         assert tool_events[0].properties is None
 
     @pytest.mark.asyncio
@@ -271,7 +274,7 @@ class TestFastMCPIntegration:
         event = tool_events[0]
         assert event.tags["env"] == "test"
         assert "bad!" not in event.tags
-        assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "minted"
+        assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "omitted"
         assert event.properties == {"flag": True, "nested": {"x": 1}}
 
 

@@ -23,9 +23,9 @@ import json
 import pytest
 
 from agentcat import AgentCatOptions, track
-from agentcat.modules.constants import MCP_SESSION_KEY, SESSION_ID_PARAM
+from agentcat.modules.constants import SESSION_ID_PARAM
 
-from .test_utils import FASTMCP_TOOLRESULT_HAS_IS_ERROR, sid
+from .test_utils import FASTMCP_TOOLRESULT_HAS_IS_ERROR
 from .test_utils.flavors import flavors
 
 # (error key, structured key) as each flavor's own result model spells them.
@@ -71,7 +71,7 @@ async def test_the_event_response_keeps_its_eras_own_field_names(flavor, capture
     async with flavor.client(built.server) as client:
         await flavor.list_tools(client)
         await flavor.call(
-            client, "echo", {"text": "hi", SESSION_ID_PARAM: sid("supplied")}
+            client, "echo", {"text": "hi", SESSION_ID_PARAM: "response-shape"}
         )
 
     response = capture[0].response
@@ -83,8 +83,7 @@ async def test_the_event_response_keeps_its_eras_own_field_names(flavor, capture
     # With `error_key` None this asserts NEITHER error spelling appears, which
     # is strictly stronger than the case where one is expected.
     assert not (BOTH_SPELLINGS - {error_key, structured_key}) & set(response)
-    # ...and it is the customer's own result, undecorated: the mint-back is
-    # wire-only and must never reach the analytics payload.
+    # ...and it is the customer's own result: AgentCat adds nothing to it.
     assert response[structured_key] == {"result": "echo:hi"}
-    assert MCP_SESSION_KEY not in json.dumps(response)
+    assert "mcp_session" not in json.dumps(response)
     assert "[session_id" not in json.dumps(response)

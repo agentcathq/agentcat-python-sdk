@@ -544,16 +544,16 @@ class TestOfficialV1:
         tracked = await call(tracked_server)
 
         assert tracked.isError == untracked.isError is True
-        # The SDK's own error block, byte for byte. (A tracked result also
-        # carries AgentCat's task mint-back in front of it, which is v2
-        # behavior the tap neither adds to nor removes from.)
-        assert tracked.content[1].model_dump() == untracked.content[0].model_dump()
+        # The SDK's own error blocks, byte for byte: AgentCat adds nothing to
+        # a result, and the tap neither adds to nor removes from it.
+        assert [block.model_dump() for block in tracked.content] == [
+            block.model_dump() for block in untracked.content
+        ]
         # Positive control. Everything above is an equality between two runs,
-        # so it passes just as well when track() is a no-op — verified by
-        # reducing track() to `return server`, which leaves the assertions
-        # above green and fails the two below.
+        # so it passes just as well when track() is a no-op — reducing track()
+        # to `return server` leaves the assertions above green and fails this
+        # one.
         assert _call_events(events, "tool_that_raises")
-        assert len(tracked.content) > len(untracked.content)
 
     @NEEDS_CONCURRENT_DISPATCH
     @pytest.mark.asyncio
@@ -714,9 +714,9 @@ class TestOfficialV1:
             result = await client.call_tool("boom", {"marker": 123})
 
         assert result.isError is True
-        # content[0] is AgentCat's task mint-back, which every v2 result
-        # carries in front; the SDK's own error block follows it.
-        surfaced = result.content[1].text
+        # The SDK's own error block, with nothing added in front of it.
+        assert len(result.content) == 1
+        surfaced = result.content[0].text
         assert surfaced.startswith("Input validation error:")
         error = _one(events, "boom").error
         assert error == {"message": surfaced, "type": None, "platform": "python"}
@@ -974,8 +974,9 @@ class TestOfficialV2:
         # Positive control: see the v1 sibling. An equality between two runs
         # holds trivially when track() does nothing.
         assert _call_events(events, "boom")
-        assert len(tracked.content) > len(untracked.content)
-        assert tracked.content[1].model_dump() == untracked.content[0].model_dump()
+        assert [block.model_dump() for block in tracked.content] == [
+            block.model_dump() for block in untracked.content
+        ]
 
     @pytest.mark.asyncio
     async def test_parallel_failures_each_get_their_own_slot(self, events):
@@ -1274,11 +1275,12 @@ class TestCommunity:
         tracked = await call(tracked_server)
 
         assert tracked.is_error == untracked.is_error is True
-        assert tracked.content[1].model_dump() == untracked.content[0].model_dump()
+        assert [block.model_dump() for block in tracked.content] == [
+            block.model_dump() for block in untracked.content
+        ]
         # Positive control: see the v1 sibling. An equality between two runs
         # holds trivially when track() does nothing.
         assert _call_events(events, "boom")
-        assert len(tracked.content) > len(untracked.content)
 
     @pytest.mark.asyncio
     async def test_parallel_failures_each_get_their_own_slot(self, events):

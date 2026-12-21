@@ -2,17 +2,16 @@
 
 Every adapter — lowlevel v1, lowlevel v2, community FastMCP — wraps the
 customer's handler with the same steps: resolve (handles, actor, client),
-strip the parameters we injected, run, publish exactly one event, decorate the
-wire result. This module is that shared middle. The primitives it composes
-live in handles.py / injection.py / client_identity.py and are never
-re-derived here.
+strip the parameters we injected, run, publish exactly one event, and hand the
+customer's result back unchanged. This module is that shared middle. The
+primitives it composes live in handles.py / injection.py / client_identity.py
+and are never re-derived here.
 
 Engine code: nothing version-specific from `mcp`/`fastmcp` is imported, so it
 loads identically under mcp 1.x and 2.x. Nothing here may raise into the
 customer's server, and nothing here mutates a customer object — the published
-event carries the RAW arguments and the UNDECORATED result (mint-back is
-wire-only), `get_stripped_arguments` returns a new dict and `decorate_content`
-a new list.
+event carries the RAW arguments and the customer's result, and
+`get_stripped_arguments` returns a new dict.
 
 Cross-SDK contract: 2026-07-28-cross-sdk-changelog.md §3.4, §6.2-§6.5; TS
 reference src/engine/callWrap.ts.
@@ -33,9 +32,7 @@ from agentcat.modules.constants import CONTEXT_PARAM
 from agentcat.modules.handles import (
     HandleResolution,
     build_handle_tags,
-    build_mint_back_text,
-    build_structured_mint_back,
-    mirror_into_structured_content,
+    derive_conversation_session_id,
     resolve_handles,
 )
 from agentcat.modules.identify import resolve_identity
@@ -100,7 +97,7 @@ async def resolve_call(
     """Resolve handles, actor, client and intent. Publishes nothing.
 
     None of the four resolvers raises: a `resolve_session_id` hook that blows up
-    mints silently, a broken `identify` yields an anonymous call, and the
+    leaves the call sessionless, a broken `identify` yields an anonymous call, and the
     client ladder floors at an empty identity. `tool_name` is taken so every
     adapter calls this with one shape; intent capture is unconditional.
 
@@ -111,10 +108,13 @@ async def resolve_call(
     taken from their handler nor consumed as ours.
 
     A tool absent from `declared_session_params` is ours — including one this
-    instance never listed. That is the common case on stateless HTTP and it
-    degrades safely: a customer's foreign value in that window is classified
-    `invalid` rather than `foreign`, and both publish sessionless (a value
-    spelling `start` instead mints, exactly as on a parameter we injected).
+    instance never listed. That is the common case on stateless HTTP: a
+    customer's own value in that window is read as a conversation value
+    rather than classified `foreign`.
+
+    The session ID itself is not settled here: a `supplied` value is hashed
+    with the actor, so `publish_tool_call_event` derives it once the event
+    timestamp exists.
     """
     resolution = await resolve_handles(
         raw_arguments,
@@ -159,11 +159,7 @@ async def get_stripped_arguments(
     registry matches what any listing instance advertised. Only a failed
     rebuild falls back to the shape+config-aware strip (see
     `injected_parameter_names`): a name is removed only when the enabled
-    options would have injected it AND, for `session_id`, the value matches
-    our minted shape or the `start` sentinel — a customer-declared parameter
-    rides through to their handler. The fallback also clears the
-    output-injection registry, so the structured mirror stops gating on
-    knowledge we no longer have (§3.4b).
+    options would have injected it.
     """
     registry = data.injected_params_registry
     if registry is None and rebuild is not None:
@@ -176,16 +172,14 @@ async def get_stripped_arguments(
                 "Warning: injection registry rebuild-on-demand failed for tool "
                 f"'{tool_name}', falling back to heuristic strip - {e}"
             )
-            # Only the mirror gate is cleared. `injected_params_registry` is
-            # left alone: it is already None on this path, and assigning would
-            # destroy a good registry a concurrent call had just stored while
-            # this one was awaiting — after which every later call would
-            # heuristic-strip and eat customer `context` parameters.
-            data.output_injection_registry = None
+            # `injected_params_registry` is left alone: it is already None on
+            # this path, and assigning would destroy a good registry a
+            # concurrent call had just stored while this one was awaiting —
+            # after which every later call would heuristic-strip and eat
+            # customer `context` parameters.
         else:
             registry = result.injected_params
             data.injected_params_registry = result.injected_params
-            data.output_injection_registry = result.output_injected
             data.declared_session_params |= result.declared_session_params
             write_to_log(
                 "Rebuilt injection registries on demand "
@@ -202,7 +196,7 @@ def detect_mrtr(
     """Classify one round of a multi round-trip tool call (§6.4).
 
     `input_required` wins: an intermediate round that is itself a continuation
-    is still intermediate, and only a completing round carries the mint-back.
+    is still intermediate.
 
     A continuation is EITHER shape the SEP-2322 driver can send. It answers an
     intermediate round that carried `input_requests` with the collected
@@ -223,48 +217,6 @@ def detect_mrtr(
     return None
 
 
-def decorate_content(
-    content: list[Any] | None,
-    res: HandleResolution,
-    make_text_block: Callable[[str], Any],
-) -> list[Any] | None:
-    """The leading mint-back block, or None to leave the result untouched.
-
-    Prepended, not appended: an ID at the tail of a long result is what
-    clients truncate away. Error state is deliberately not an input: the retry
-    after a failure has to carry the same session, so `isError` results
-    decorate on identical terms (§3.4a). Whether there is anything to say at
-    all stays the single ruling of `build_mint_back_text` — a session minted
-    on this call, or a supplied one this server never issued; never in hook
-    mode, and never for a parameter AgentCat did not inject.
-    """
-    text = build_mint_back_text(res)
-    if text is None or not isinstance(content, list):
-        return None
-    return [make_text_block(text), *content]
-
-
-def structured_mirror(
-    sc: Any,
-    res: HandleResolution,
-    tool_name: str,
-    output_registry: set[str] | None,
-) -> Any | None:
-    """Handle state mirrored into `structuredContent`, or None (§3.4b).
-
-    Gated on the output-injection registry: mirroring a key the tool's own
-    `outputSchema` never declared fails the customer's entire result on a
-    schema-validating client. No registry at all means the rebuild failed —
-    mirror anyway, since no schema we know about can be in play.
-    """
-    if output_registry is not None and tool_name not in output_registry:
-        return None
-    mint = build_structured_mint_back(res)
-    if mint is None:
-        return None
-    return mirror_into_structured_content(sc, mint)
-
-
 async def publish_tool_call_event(
     server_key: Any,
     data: AgentCatData,
@@ -282,7 +234,7 @@ async def publish_tool_call_event(
     """Publish the one event a v2 tool call produces. Never raises.
 
     The event records the call as the agent made it: RAW arguments (handles and
-    `context` included) and the customer's undecorated result. SDK tags merge
+    `context` included) and the customer's result. SDK tags merge
     over the customer's, so they win on collision and ride outside the 50-tag
     customer cap `validate_tags` enforces (§6.5).
 
@@ -290,15 +242,30 @@ async def publish_tool_call_event(
     failure — the adapter decides, because only it knows whether it holds a
     live exception or the `isError` result the SDK already flattened it into.
     A failure always records an error object, never a bare `is_error` flag.
+
+    A `supplied` session ID is derived here, the one place where both of its
+    inputs are settled: the actor `identify` resolved for this call and the
+    event timestamp, whose UTC date is part of the hash.
     """
     try:
         now = datetime.now(timezone.utc)
+        # Events timestamp when the call STARTED; the adapter measured how long
+        # ago that was.
+        timestamp = now - timedelta(milliseconds=duration_ms) if duration_ms else now
+        session_id = rc.resolution.session_id
+        if rc.resolution.session_key is not None:
+            actor_id = rc.actor.user_id if rc.actor else None
+            session_id = derive_conversation_session_id(
+                rc.resolution.session_key,
+                data.project_id,
+                actor_id if isinstance(actor_id, str) else None,
+                timestamp,
+            )
         event = UnredactedEvent(
-            # "" is sessionless (invalid/foreign); the wire carries null.
-            session_id=rc.resolution.session_id or None,
-            # Events timestamp when the call STARTED; the adapter measured how
-            # long ago that was.
-            timestamp=now - timedelta(milliseconds=duration_ms) if duration_ms else now,
+            # "" is sessionless (omitted/foreign); the wire carries null and
+            # the backend assigns the session.
+            session_id=session_id or None,
+            timestamp=timestamp,
             event_type=EventType.MCP_TOOLS_CALL.value,
             resource_name=tool_name,
             user_intent=rc.intent,

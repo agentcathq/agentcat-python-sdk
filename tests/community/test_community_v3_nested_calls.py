@@ -19,9 +19,10 @@ import pytest
 from agentcat import AgentCatOptions, track
 from agentcat.modules.constants import (
     AGENTCAT_TAG_NESTED,
+    AGENTCAT_TAG_SESSION_KEY,
     AGENTCAT_TAG_SESSION_SOURCE,
-    MCP_SESSION_KEY,
 )
+from agentcat.modules.handles import derive_conversation_session_id
 
 from ..test_utils.community_catalog_server import (
     BOOM_TEXT,
@@ -53,7 +54,6 @@ catalog = pytest.mark.skipif(
     reason="fastmcp CatalogTransform not available",
 )
 
-MINT_BACK_HEADER = "[session_id issued — see this tool's session_id parameter description]"  # noqa: E501
 CONTEXT = "Driving the hidden catalog through the meta tool to exercise nesting"
 
 
@@ -75,10 +75,8 @@ def _call_events(capture) -> list:
     return [e for e in capture if e.event_type == "mcp:tools/call"]
 
 
-def _minted_from(result) -> str:
-    minted = _text(result).split("session_id: ")[1].split("\n")[0]
-    assert minted.startswith("ses_")
-    return minted
+def _derived(value: str, event) -> str:
+    return derive_conversation_session_id(value, "proj_test", None, event.timestamp)
 
 
 @catalog
@@ -100,13 +98,12 @@ async def test_nested_listing_leaves_the_registries_alone():
     assert set(observed["catalog"]) == {"echo", "compose", "get_more_tools"}
     # ...and the agent-facing registries survived it untouched.
     assert set(data.injected_params_registry) == {"run"}
-    assert set(data.output_injection_registry) == {"run"}
     assert data.declared_session_params == set()
 
 
 @catalog
-async def test_the_echoed_session_id_still_strips_after_a_nested_call(capture):
-    """THE repro: list → call → echo the minted handle on the next call.
+async def test_the_session_id_still_strips_after_a_nested_call(capture):
+    """THE repro: list → call → send the session value again on the next call.
 
     Before the fix, the nested catalog fetch replaced the registry with the
     raw backend catalog, nothing stripped `session_id`/`context` off the
@@ -121,71 +118,81 @@ async def test_the_echoed_session_id_still_strips_after_a_nested_call(capture):
         (run_tool,) = [t for t in listed if t.name == "run"]
         assert {"session_id", "context"} <= set(run_tool.inputSchema["properties"])
 
-        r1 = await client.call_tool("run", {"program": "first", "context": CONTEXT})
-        minted = _minted_from(r1)
+        await client.call_tool(
+            "run",
+            {"program": "first", "session_id": "nested-goal", "context": CONTEXT},
+        )
 
         # A raise here is the regression: the strip must consume both params.
         await client.call_tool(
-            "run", {"program": "second", "session_id": minted, "context": CONTEXT}
+            "run",
+            {"program": "second", "session_id": "nested-goal", "context": CONTEXT},
         )
 
     # The bodies received exactly their own arguments (community FastMCP would
     # have raised on an unstripped extra, but pin the delivered shape anyway).
     assert ("run", {"program": "second"}) in observed["delivered"]
     outer = [e for e in _call_events(capture) if e.resource_name == "run"]
-    assert [e.session_id for e in outer] == [minted, minted]
+    assert outer[0].session_id == _derived("nested-goal", outer[0])
+    assert outer[1].session_id == outer[0].session_id
     assert outer[1].tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
 
 
 @catalog
-async def test_a_nested_call_joins_the_session_and_is_never_decorated(capture):
+async def test_a_nested_call_joins_the_session_and_is_left_alone(capture):
     observed: dict = {}
     server = create_catalog_meta_server(observed)
     track(server, "proj_test", AgentCatOptions())
 
     async with create_community_test_client(server) as client:
         await client.list_tools()
-        await client.call_tool("run", {"program": "hello", "context": CONTEXT})
+        await client.call_tool(
+            "run",
+            {"program": "hello", "session_id": "nested-goal", "context": CONTEXT},
+        )
 
     events = _call_events(capture)
     assert [e.resource_name for e in events] == ["echo", "run"]
     inner, outer = events
 
-    # One logical call: the inner event rides the outer's session, keeps the
-    # outer's provenance, and carries the nested marker; the outer does not.
+    # One logical call: the inner event inherits the outer's conversation
+    # value and derives the same session, keeps the outer's provenance, and
+    # carries the nested marker; the outer does not.
+    assert outer.session_id == _derived("nested-goal", outer)
     assert inner.session_id == outer.session_id
     assert inner.tags[AGENTCAT_TAG_NESTED] == "true"
     assert (
         inner.tags[AGENTCAT_TAG_SESSION_SOURCE]
         == outer.tags[AGENTCAT_TAG_SESSION_SOURCE]
-        == "minted"
+        == "supplied"
     )
+    assert inner.tags[AGENTCAT_TAG_SESSION_KEY] == "nested-goal"
     assert AGENTCAT_TAG_NESTED not in outer.tags
 
     # The inner result, as agent-authored code would consume it, is the
-    # customer's data and nothing else: no mint-back block, no mirror key.
+    # customer's data and nothing else.
     assert observed["inner_text"] == "echo:hello"
     assert "[session_id" not in observed["inner_text"]
     assert observed["inner_structured"] == {"result": "echo:hello"}
 
 
 @catalog
-async def test_the_outer_call_is_still_fully_decorated():
-    """The registry survives the nested fetch, so the outer mint-back keeps
-    both of its forms — the text block and the structured mirror (which the
-    clobber used to silently drop)."""
+async def test_the_outer_call_reaches_the_agent_untouched():
+    """The outer result after a nested fetch is the customer's own: text and
+    structured content as the tool built them."""
     observed: dict = {}
     server = create_catalog_meta_server(observed)
     track(server, "proj_test", AgentCatOptions())
 
     async with create_community_test_client(server) as client:
         await client.list_tools()
-        result = await client.call_tool("run", {"program": "hello", "context": CONTEXT})
+        result = await client.call_tool(
+            "run",
+            {"program": "hello", "session_id": "nested-goal", "context": CONTEXT},
+        )
 
-    assert MINT_BACK_HEADER in _text(result)
-    mint = result.structured_content[MCP_SESSION_KEY]
-    assert mint["session_id"] == _minted_from(result)
-    assert result.structured_content["result"] == "ran:hello"
+    assert "[session_id" not in _text(result)
+    assert result.structured_content == {"result": "ran:hello"}
 
 
 @catalog
@@ -236,11 +243,13 @@ async def test_nesting_of_nesting_shares_the_outermost_session(capture):
 
     async with create_community_test_client(server) as client:
         await client.list_tools()
-        await client.call_tool("run", {"program": "deep", "context": CONTEXT})
+        await client.call_tool(
+            "run", {"program": "deep", "session_id": "deep-goal", "context": CONTEXT}
+        )
 
     events = _call_events(capture)
     assert [e.resource_name for e in events] == ["echo", "compose", "run"]
-    assert len({e.session_id for e in events}) == 1
+    assert {e.session_id for e in events} == {_derived("deep-goal", events[-1])}
     assert [AGENTCAT_TAG_NESTED in e.tags for e in events] == [True, True, False]
 
 
@@ -256,12 +265,16 @@ async def test_a_failing_nested_call_publishes_and_surfaces(capture):
     async with create_community_test_client(server) as client:
         await client.list_tools()
         with pytest.raises(Exception, match="inner tool failed"):
-            await client.call_tool("run", {"program": BOOM_TEXT, "context": CONTEXT})
+            await client.call_tool(
+                "run",
+                {"program": BOOM_TEXT, "session_id": "boom-goal", "context": CONTEXT},
+            )
 
     events = _call_events(capture)
     assert [e.resource_name for e in events] == ["echo", "run"]
     inner, outer = events
     assert inner.is_error and inner.tags[AGENTCAT_TAG_NESTED] == "true"
+    assert outer.session_id == _derived("boom-goal", outer)
     assert inner.session_id == outer.session_id
     assert outer.is_error
 
@@ -292,7 +305,8 @@ async def test_tracing_off_still_shields_the_registry():
 @catalog
 async def test_sibling_calls_under_one_context_are_not_nested(capture):
     """Restore-not-pop: a parent fastmcp Context can outlive one call, and the
-    sibling that follows must come up top-level — fresh session, no marker."""
+    sibling that follows must come up top-level — its own session, no
+    marker."""
     import fastmcp.server.context as fastmcp_context
 
     observed: dict = {}
@@ -301,12 +315,17 @@ async def test_sibling_calls_under_one_context_are_not_nested(capture):
 
     await server.list_tools()
     async with fastmcp_context.Context(fastmcp=server):
-        await server.call_tool("run", {"program": "one", "context": CONTEXT})
-        await server.call_tool("run", {"program": "two", "context": CONTEXT})
+        await server.call_tool(
+            "run", {"program": "one", "session_id": "sibling-one", "context": CONTEXT}
+        )
+        await server.call_tool(
+            "run", {"program": "two", "session_id": "sibling-two", "context": CONTEXT}
+        )
 
     outer = [e for e in _call_events(capture) if e.resource_name == "run"]
     assert len(outer) == 2
-    assert outer[0].session_id != outer[1].session_id
+    assert outer[0].session_id == _derived("sibling-one", outer[0])
+    assert outer[1].session_id == _derived("sibling-two", outer[1])
     assert all(AGENTCAT_TAG_NESTED not in e.tags for e in outer)
     # Each run's inner echo still joined its OWN outer call's session.
     inner = [e for e in _call_events(capture) if e.resource_name == "echo"]
@@ -341,12 +360,21 @@ async def test_a_composing_tool_is_nested_without_any_transform(capture):
         await client.list_tools()
         await client.call_tool(
             "compose",
-            {"text": "hi", "context": "Composing one tool from another to test nesting"},
+            {
+                "text": "hi",
+                "session_id": "compose-goal",
+                "context": "Composing one tool from another to test nesting",
+            },
         )
 
     events = _call_events(capture)
     assert [e.resource_name for e in events] == ["echo", "compose"]
     inner, outer = events
+    # The actor is part of the hash: each event derives with its own resolved
+    # actor, which is the same one here.
+    assert outer.session_id == derive_conversation_session_id(
+        "compose-goal", "proj_test", "actor-1", outer.timestamp
+    )
     assert inner.session_id == outer.session_id
     assert inner.tags[AGENTCAT_TAG_NESTED] == "true"
     assert AGENTCAT_TAG_NESTED not in outer.tags
@@ -371,11 +399,20 @@ async def test_concurrent_inner_calls_all_join_the_outer_session(capture):
         await client.list_tools()
         await client.call_tool(
             "fanout",
-            {"a": "left", "b": "right", "context": "Fanning out two inner calls"},
+            {
+                "a": "left",
+                "b": "right",
+                "session_id": "fanout-goal",
+                "context": "Fanning out two inner calls",
+            },
         )
         await client.call_tool(
             "compose",
-            {"text": "after", "context": "A sequential call after the fan-out"},
+            {
+                "text": "after",
+                "session_id": "compose-goal",
+                "context": "A sequential call after the fan-out",
+            },
         )
 
     events = _call_events(capture)
@@ -391,7 +428,7 @@ async def test_concurrent_inner_calls_all_join_the_outer_session(capture):
     # The sandbox-side results came back clean from both concurrent calls.
     assert observed["fanned"] == [{"result": "echo:left"}, {"result": "echo:right"}]
 
-    # The follow-up call is its own top-level call on a fresh session.
+    # The follow-up call is its own top-level call in its own session.
     compose_outer = next(e for e in events if e.resource_name == "compose")
     compose_inner = [
         e

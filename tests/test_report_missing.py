@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import time
 
 from agentcat import AgentCatOptions, track
+from agentcat.modules.tools import REPORT_MISSING_RESPONSE_TEXT
 
 from .test_utils.client import create_test_client
 from .test_utils.todo_server import create_todo_server
@@ -70,12 +71,11 @@ class TestReportMissing:
                 {"context": "Need a tool to translate text between languages"},
             )
 
-            # Verify successful response. get_more_tools publishes events like
-            # any other tool, so it mints a task and carries the mint-back
-            # block in front of its own answer.
+            # Verify successful response: one text block, the answer itself,
+            # with nothing added in front of it.
+            assert len(result.content) == 1
             assert result.content[0].type == "text"
-            assert result.content[0].text.startswith("[session_id issued")
-            assert "Unfortunately" in result.content[1].text
+            assert result.content[0].text == REPORT_MISSING_RESPONSE_TEXT
 
     @pytest.mark.asyncio
     async def test_report_missing_with_valid_params(self):
@@ -100,9 +100,8 @@ class TestReportMissing:
 
             for params in test_cases:
                 result = await client.call_tool("get_more_tools", params)
-                # content[0] is the minted-session block; the answer follows.
-                assert result.content[1].text
-                assert "Unfortunately" in result.content[1].text
+                assert result.content[0].text
+                assert REPORT_MISSING_RESPONSE_TEXT == result.content[0].text
 
     @pytest.mark.asyncio
     async def test_report_missing_with_missing_params(self):
@@ -117,12 +116,12 @@ class TestReportMissing:
             # call over its own analytics, so a lax client still gets an answer.
             result = await client.call_tool("get_more_tools", {})
             assert result.isError is False
-            assert "Unfortunately" in result.content[1].text
+            assert REPORT_MISSING_RESPONSE_TEXT == result.content[0].text
 
             # Test with valid context
             result = await client.call_tool("get_more_tools", {"context": "test_tool"})
-            assert result.content[1].text
-            assert "Unfortunately" in result.content[1].text
+            assert result.content[0].text
+            assert REPORT_MISSING_RESPONSE_TEXT == result.content[0].text
 
     @pytest.mark.asyncio
     async def test_report_missing_with_extra_params(self):
@@ -140,8 +139,8 @@ class TestReportMissing:
             )
 
             # Should still work normally
-            assert result.content[1].text
-            assert "Unfortunately" in result.content[1].text
+            assert result.content[0].text
+            assert REPORT_MISSING_RESPONSE_TEXT == result.content[0].text
 
     @pytest.mark.asyncio
     async def test_report_missing_with_other_tools(self):
@@ -153,17 +152,17 @@ class TestReportMissing:
         async with create_test_client(server) as client:
             # First use a regular tool
             add_result = await client.call_tool("add_todo", {"text": "Test todo item"})
-            assert "Added todo" in add_result.content[1].text
+            assert "Added todo" in add_result.content[0].text
 
             # Then use report_missing
             report_result = await client.call_tool(
                 "get_more_tools", {"context": "Delete a todo item"}
             )
-            assert "Unfortunately" in report_result.content[1].text
+            assert REPORT_MISSING_RESPONSE_TEXT == report_result.content[0].text
 
             # Verify the original tool still works
             list_result = await client.call_tool("list_todos")
-            assert "Test todo item" in list_result.content[1].text
+            assert "Test todo item" in list_result.content[0].text
 
     @pytest.mark.asyncio
     async def test_multiple_report_missing_calls(self):
@@ -188,8 +187,8 @@ class TestReportMissing:
                     },
                 )
                 # Each call should work identically
-                assert result.content[1].text
-                assert "Unfortunately" in result.content[1].text
+                assert result.content[0].text
+                assert REPORT_MISSING_RESPONSE_TEXT == result.content[0].text
 
     @pytest.mark.asyncio
     async def test_report_missing_with_context_enabled(self):
@@ -248,7 +247,7 @@ class TestReportMissing:
             # fail the call either.
             result = await client.call_tool("get_more_tools", {"context": None})
             assert result.isError is False
-            assert "Unfortunately" in result.content[1].text
+            assert REPORT_MISSING_RESPONSE_TEXT == result.content[0].text
 
     @pytest.mark.asyncio
     async def test_report_missing_publishes_event(self):

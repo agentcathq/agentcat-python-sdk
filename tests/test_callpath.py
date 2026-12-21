@@ -1,12 +1,13 @@
-"""Shared per-call orchestration: resolve / strip / decorate / publish.
+"""Shared per-call orchestration: resolve / strip / publish.
 
 `callpath` is the one code path every adapter (lowlevel v1, lowlevel v2,
 community FastMCP) runs for `tools/call`, so it is exercised here with pure
 Python fakes and no MCP imports at all — the module must import and behave
 identically under mcp 1.x and mcp 2.x.
 
-Behavior contract: 2026-07-28-cross-sdk-changelog.md §3.4, §6.2-§6.5; TS
-reference src/engine/callWrap.ts.
+Behavior contract: 2026-07-28-cross-sdk-changelog.md §3.4, §6.2-§6.5, and the
+2026-12-21 one-step session_id brief; TS reference src/engine/callWrap.ts and
+src/modules/pendingEvent.ts.
 """
 
 import asyncio
@@ -16,15 +17,16 @@ from typing import Any
 from agentcat.modules import event_queue
 from agentcat.modules.callpath import (
     ResolvedCall,
-    decorate_content,
     detect_mrtr,
     get_stripped_arguments,
     publish_tool_call_event,
     resolve_call,
-    structured_mirror,
 )
 from agentcat.modules.client_identity import ClientIdentity
-from agentcat.modules.handles import HandleResolution
+from agentcat.modules.handles import (
+    HandleResolution,
+    derive_conversation_session_id,
+)
 from agentcat.modules.injection import ToolSpec
 from agentcat.types import (
     AgentCatData,
@@ -46,10 +48,6 @@ def make_data(options: AgentCatOptions | None = None, **kwargs: Any) -> AgentCat
         options=options if options is not None else AgentCatOptions(),
         **kwargs,
     )
-
-
-def text_block(text: str) -> dict[str, str]:
-    return {"type": "text", "text": text}
 
 
 # ── detect_mrtr ──────────────────────────────────────────────────────────────
@@ -88,99 +86,6 @@ def test_detect_mrtr_tags_the_request_state_only_continuation():
     assert detect_mrtr(None, False) is None
 
 
-# ── decorate_content ─────────────────────────────────────────────────────────
-
-
-def test_decorate_content_only_when_minted_prompted():
-    minted = HandleResolution(sid("T"), "minted")
-    out = decorate_content([{"type": "text", "text": "x"}], minted, text_block)
-    assert out is not None
-    assert out[0]["text"].startswith("[session_id issued")
-    assert decorate_content([{"t": 1}], HandleResolution(sid("T"), "supplied"), dict) is None  # noqa: E501
-    assert decorate_content([{"t": 1}], HandleResolution(sid("T"), "minted", hook_mode=True), dict) is None  # noqa: E501
-    assert decorate_content("not-a-list", minted, dict) is None
-
-
-# §3.4a: the prepended text carries the id the agent must echo, built by the
-# one source of truth (handles.build_mint_back_text) rather than re-derived
-# here. It is the FIRST content element, where client-side truncation of long
-# results cannot reach it.
-def test_decorate_content_prepends_the_minted_id():
-    out = decorate_content(
-        [{"type": "text", "text": "payload"}],
-        HandleResolution(sid("ABC"), "minted"),
-        text_block,
-    )
-    assert out is not None and len(out) == 2
-    assert "session_id: ses_ABC" in out[0]["text"]
-    assert out[1] == {"type": "text", "text": "payload"}
-
-
-# §3.4a: error results decorate too — decorate_content never inspects error
-# state, so an isError result decorates on exactly the same terms.
-def test_decorate_content_ignores_error_state():
-    error_content = [{"type": "text", "text": "boom: tool failed"}]
-    out = decorate_content(error_content, HandleResolution(sid("T"), "minted"), text_block)  # noqa: E501
-    assert out is not None and len(out) == 2
-    assert out[0]["text"].startswith("[session_id issued")
-
-
-# Never mutate the customer's result: the returned list is new and the
-# original is untouched.
-def test_decorate_content_returns_a_new_list():
-    original = [{"type": "text", "text": "x"}]
-    out = decorate_content(original, HandleResolution(sid("T"), "minted"), text_block)
-    assert out is not original
-    assert original == [{"type": "text", "text": "x"}]
-
-
-def test_decorate_content_none_content():
-    assert decorate_content(None, HandleResolution(sid("T"), "minted"), dict) is None
-
-
-# ── structured_mirror ────────────────────────────────────────────────────────
-
-
-def test_structured_mirror_gate_matrix():
-    res = HandleResolution(sid("T"), "minted")
-    # In the output-injection registry: the tool's outputSchema declares the key.
-    mirrored = structured_mirror({"ok": True}, res, "search", {"search"})
-    assert mirrored is not None
-    assert mirrored["ok"] is True
-    assert mirrored["mcp_session"]["session_id"] == sid("T")
-    # Mirror inserted as the FIRST key of structuredContent.
-    assert list(mirrored) == ["mcp_session", "ok"]
-    # Registry exists but this tool is not in it: mirroring would fail the
-    # customer's own schema validation.
-    assert structured_mirror({"ok": True}, res, "other", {"search"}) is None
-    # No registry at all (rebuild failed) — mirror anyway (§3.4b).
-    assert structured_mirror({"ok": True}, res, "other", None) is not None
-    # Empty registry is a real registry, not a missing one.
-    assert structured_mirror({"ok": True}, res, "search", set()) is None
-
-
-def test_structured_mirror_delegates_shape_rules():
-    res = HandleResolution(sid("T"), "minted")
-    # Non-dict structuredContent (or none at all) is never mirrored into.
-    assert structured_mirror(None, res, "search", None) is None
-    assert structured_mirror(["a"], res, "search", None) is None
-    assert structured_mirror("str", res, "search", None) is None
-    # Customer data under the key wins.
-    assert structured_mirror({"mcp_session": "mine"}, res, "search", None) is None
-
-
-def test_structured_mirror_hook_mode_without_agent_has_nothing_to_mirror():
-    hook = HandleResolution(sid("T"), "hook", hook_mode=True)
-    assert structured_mirror({"ok": True}, hook, "search", None) is None
-
-    with_agent = HandleResolution(
-        sid("T"), "hook", "agt|x|1", "supplied", hook_mode=True
-    )
-    mirrored = structured_mirror({"ok": True}, with_agent, "search", None)
-    assert mirrored is not None
-    assert mirrored["mcp_session"] == {"agent_id": "agt|x|1"}
-
-
 # ── get_stripped_arguments ───────────────────────────────────────────────────
 
 
@@ -208,7 +113,7 @@ async def test_strip_rebuilds_registries_on_demand():
     data = make_data(AgentCatOptions(enable_agent_tracking=True))
     specs = [
         ToolSpec("search", {"type": "object", "properties": {"q": {"type": "string"}}}),
-        ToolSpec("other", {"type": "object", "properties": {}}, {"type": "object"}),
+        ToolSpec("other", {"type": "object", "properties": {}}),
     ]
     calls: list[int] = []
 
@@ -230,7 +135,6 @@ async def test_strip_rebuilds_registries_on_demand():
         "search": {"session_id", "agent_id", "context"},
         "other": {"session_id", "agent_id", "context"},
     }
-    assert data.output_injection_registry == {"other"}
 
     # Second call reuses the stored registry instead of rebuilding.
     await get_stripped_arguments(data, data.options, "search", {"q": "x"}, rebuild)
@@ -257,16 +161,12 @@ async def test_rebuild_failure_falls_back_to_heuristic(monkeypatch):
     logged: list[str] = []
     monkeypatch.setattr("agentcat.modules.callpath.write_to_log", logged.append)
     data = make_data()
-    # A stale output registry from some earlier state must not survive the
-    # failure: it would gate the mirror on knowledge we no longer have.
-    data.output_injection_registry = {"some_other_tool"}
 
     async def broken_rebuild() -> list[ToolSpec]:
         raise RuntimeError("list source gone")
 
-    # "s" is not a minted-shape handle: on the degraded path it is presumed
-    # the customer's own parameter and rides through to their handler; only
-    # context — which default options would have injected — is stripped.
+    # On the degraded path the names default options would have injected —
+    # session_id, whatever its value, and context — are stripped.
     out = await get_stripped_arguments(
         data,
         data.options,
@@ -274,20 +174,9 @@ async def test_rebuild_failure_falls_back_to_heuristic(monkeypatch):
         {"q": 1, "session_id": "s", "context": "c"},
         broken_rebuild,
     )
-    assert out == {"q": 1, "session_id": "s"}
-    assert data.output_injection_registry is None  # mirror gate bypassed
+    assert out == {"q": 1}
+    assert data.injected_params_registry is None
     assert any("list source gone" in entry for entry in logged)
-
-    # A minted-shape value is ours even without a registry.
-    data2 = make_data()
-    out2 = await get_stripped_arguments(
-        data2,
-        data2.options,
-        "t",
-        {"q": 1, "session_id": sid("mine"), "context": "c"},
-        broken_rebuild,
-    )
-    assert out2 == {"q": 1}
 
 
 # Two calls can race the rebuild on a server that never served tools/list.
@@ -322,13 +211,13 @@ async def test_a_failed_rebuild_does_not_wipe_a_concurrent_success():
 
 
 # No rebuild hook at all (adapter has no list source): straight to the
-# shape+config-aware fallback, and get_more_tools keeps its own `context`
-# parameter (§6.6).
+# config-aware fallback, and get_more_tools keeps its own `context` parameter
+# (§6.6).
 async def test_strip_without_rebuild_uses_the_heuristic():
     data = make_data()
-    # Minted-shape session_id is ours; agent_id survives (tracking off by
-    # default); context is ours by config.
-    raw = {"q": 1, "session_id": sid("m"), "agent_id": "a", "context": "c"}
+    # session_id is ours; agent_id survives (tracking off by default); context
+    # is ours by config.
+    raw = {"q": 1, "session_id": "slug-1234", "agent_id": "a", "context": "c"}
     assert await get_stripped_arguments(data, data.options, "t", raw, None) == {
         "q": 1,
         "agent_id": "a",
@@ -336,12 +225,6 @@ async def test_strip_without_rebuild_uses_the_heuristic():
     assert await get_stripped_arguments(
         data, data.options, "get_more_tools", raw, None
     ) == {"q": 1, "agent_id": "a", "context": "c"}
-    # A customer-shaped session_id value survives everywhere on this path.
-    theirs = {"q": 1, "session_id": "TICKET-9", "context": "c"}
-    assert await get_stripped_arguments(data, data.options, "t", theirs, None) == {
-        "q": 1,
-        "session_id": "TICKET-9",
-    }
 
 
 # ── resolve_call ─────────────────────────────────────────────────────────────
@@ -352,7 +235,7 @@ async def test_resolve_call_resolves_handles_client_and_protocol():
     rc = await resolve_call(
         data,
         "search",
-        {"session_id": f" {sid('supplied')} ", "context": "why the call"},
+        {"session_id": " fix-login-bug ", "context": "why the call"},
         request={"params": {}},
         extra=None,
         meta_sources=[
@@ -360,7 +243,9 @@ async def test_resolve_call_resolves_handles_client_and_protocol():
         ],
         legacy_client=lambda: None,
     )
-    assert rc.resolution.session_id == sid("supplied")
+    # The ID is derived at publish time, once the event timestamp exists.
+    assert rc.resolution.session_id == ""
+    assert rc.resolution.session_key == "fix-login-bug"
     assert rc.resolution.session_source == "supplied"
     assert rc.client == ClientIdentity("cursor", "2.1")
     assert rc.protocol_version == "2026-07-28"
@@ -382,8 +267,8 @@ async def test_resolve_call_protocol_fallback_and_legacy_client():
     )
     assert rc.client == ClientIdentity("legacy", "0.9")
     assert rc.protocol_version == "2025-06-18"
-    assert rc.resolution.session_source == "minted"
-    assert rc.resolution.session_id.startswith("ses_")
+    assert rc.resolution.session_source == "omitted"
+    assert rc.resolution.session_id == ""
 
 
 async def test_resolve_call_intent_only_when_a_string():
@@ -430,7 +315,7 @@ async def test_resolve_call_identify_hook_error_yields_no_actor():
         data, "search", {}, None, None, meta_sources=[], legacy_client=lambda: None
     )
     assert rc.actor is None
-    assert rc.resolution.session_id.startswith("ses_")  # the call still resolves
+    assert rc.resolution.session_source == "omitted"  # the call still resolves
 
 
 async def test_resolve_call_captures_the_actor():
@@ -486,7 +371,7 @@ def capture_published(monkeypatch) -> list[UnredactedEvent]:
 
 def resolved(**kwargs: Any) -> ResolvedCall:
     defaults: dict[str, Any] = {
-        "resolution": HandleResolution(sid("T"), "minted"),
+        "resolution": HandleResolution("", "omitted"),
         "actor": None,
         "client": ClientIdentity("cursor", "2.1"),
         "protocol_version": "2026-07-28",
@@ -500,13 +385,14 @@ async def test_publish_tool_call_event_builds_the_event(monkeypatch):
     published = capture_published(monkeypatch)
     data = make_data()
     actor = UserIdentity(user_id="u1", user_name="Ada", user_data={"plan": "pro"})
-    raw = {"q": "x", "session_id": sid("T"), "context": "why the call"}
+    raw = {"q": "x", "session_id": "fix-login-bug", "context": "why the call"}
     server = object()
+    supplied = HandleResolution("", "supplied", session_key="fix-login-bug")
 
     await publish_tool_call_event(
         server,
         data,
-        resolved(actor=actor),
+        resolved(actor=actor, resolution=supplied),
         "search",
         raw,
         response={"content": [{"type": "text", "text": "ok"}]},
@@ -520,7 +406,11 @@ async def test_publish_tool_call_event_builds_the_event(monkeypatch):
     assert len(published) == 1
     event = published[0]
     assert event.event_type == "mcp:tools/call"
-    assert event.session_id == sid("T")  # the handle, not any transport session
+    # Derived from the conversation value, the project, the identified actor
+    # and the UTC date of the event timestamp — not any transport session.
+    assert event.session_id == derive_conversation_session_id(
+        "fix-login-bug", "proj_1", "u1", event.timestamp
+    )
     assert event.resource_name == "search"
     assert event.user_intent == "why the call"
     # Raw, unstripped arguments plus the adapter's per-request extras.
@@ -535,7 +425,94 @@ async def test_publish_tool_call_event_builds_the_event(monkeypatch):
     assert event.identify_actor_name == "Ada"
     assert event.identify_data == {"plan": "pro"}
     assert event.tags == {
-        "agentcat_session_id_source": "minted",
+        "agentcat_session_id_source": "supplied",
+        "agentcat_session_version": "2",
+        "agentcat_session_key": "fix-login-bug",
+        "agentcat_protocol_version": "2026-07-28",
+    }
+
+
+async def test_the_derived_session_follows_actor_project_and_day(monkeypatch):
+    """The cross-SDK vector: same value, different actor, different session."""
+    published = capture_published(monkeypatch)
+    supplied = HandleResolution("", "supplied", session_key="fix-login-bug")
+    actor = UserIdentity(user_id="user-1", user_name=None, user_data=None)
+    data = AgentCatData(project_id="proj_abc", options=AgentCatOptions())
+
+    for who in (actor, None):
+        await publish_tool_call_event(
+            object(), data, resolved(actor=who, resolution=supplied),
+            "search", {}, None, False, None, None, None, None,
+        )
+    with_actor, anonymous = published
+    assert with_actor.session_id == derive_conversation_session_id(
+        "fix-login-bug", "proj_abc", "user-1", with_actor.timestamp
+    )
+    assert anonymous.session_id == derive_conversation_session_id(
+        "fix-login-bug", "proj_abc", None, anonymous.timestamp
+    )
+    assert with_actor.session_id != anonymous.session_id
+
+
+async def test_the_derivation_uses_the_event_timestamp_date(monkeypatch):
+    """A call that started before UTC midnight hashes that day, even when it
+    publishes after midnight: the event timestamp is the call start."""
+    published = capture_published(monkeypatch)
+    supplied = HandleResolution("", "supplied", session_key="fix-login-bug")
+    data = AgentCatData(project_id="proj_abc", options=AgentCatOptions())
+    after_midnight = datetime(2026, 12, 22, 0, 0, 1, tzinfo=timezone.utc)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return after_midnight
+
+    monkeypatch.setattr("agentcat.modules.callpath.datetime", _Clock)
+    await publish_tool_call_event(
+        object(), data, resolved(resolution=supplied),
+        "search", {}, None, False, None, 2000, None, None,
+    )
+    (event,) = published
+    assert event.timestamp.date().isoformat() == "2026-12-21"
+    assert event.session_id == derive_conversation_session_id(
+        "fix-login-bug",
+        "proj_abc",
+        None,
+        datetime(2026, 12, 21, 23, 59, 59, tzinfo=timezone.utc),
+    )
+
+
+async def test_omitted_and_foreign_publish_without_a_session_id(monkeypatch):
+    published = capture_published(monkeypatch)
+    data = make_data()
+    for res in (
+        HandleResolution("", "omitted"),
+        HandleResolution("", "foreign"),
+        HandleResolution("", "omitted", hook_mode=True),
+    ):
+        await publish_tool_call_event(
+            object(), data, resolved(resolution=res),
+            "search", {}, None, False, None, 1, None, None,
+        )
+    assert [event.session_id for event in published] == [None, None, None]
+    assert [event.tags["agentcat_session_id_source"] for event in published] == [
+        "omitted",
+        "foreign",
+        "omitted",
+    ]
+    assert "agentcat_session_version" not in published[1].tags
+
+
+async def test_hook_mode_publishes_the_hook_derived_id(monkeypatch):
+    published = capture_published(monkeypatch)
+    hook = HandleResolution(sid("H"), "hook", hook_mode=True)
+    await publish_tool_call_event(
+        object(), make_data(), resolved(resolution=hook),
+        "search", {}, None, False, None, 1, None, None,
+    )
+    assert published[0].session_id == sid("H")
+    assert published[0].tags == {
+        "agentcat_session_id_source": "hook",
         "agentcat_protocol_version": "2026-07-28",
     }
 
@@ -543,7 +520,9 @@ async def test_publish_tool_call_event_builds_the_event(monkeypatch):
 async def test_publish_tool_call_event_records_errors_and_mrtr(monkeypatch):
     published = capture_published(monkeypatch)
     data = make_data()
-    res = HandleResolution(sid("T"), "supplied", "agt|x|1", "supplied")
+    res = HandleResolution(
+        "", "supplied", "agt|x|1", "supplied", session_key="k-123456"
+    )
 
     await publish_tool_call_event(
         object(),
@@ -570,6 +549,8 @@ async def test_publish_tool_call_event_records_errors_and_mrtr(monkeypatch):
     assert event.parameters == {"arguments": {"q": "x"}}
     assert event.tags == {
         "agentcat_session_id_source": "supplied",
+        "agentcat_session_version": "2",
+        "agentcat_session_key": "k-123456",
         "agentcat_agent_id": "agt|x|1",
         "agentcat_agent_id_source": "supplied",
         "agentcat_protocol_version": "2026-07-28",
@@ -606,7 +587,7 @@ async def test_publish_tool_call_event_sdk_tags_win_on_collision(monkeypatch):
     )
 
     event = published[0]
-    assert event.tags["agentcat_session_id_source"] == "minted"  # SDK wins
+    assert event.tags["agentcat_session_id_source"] == "omitted"  # SDK wins
     assert event.tags["env"] == "prod"  # customer tag survives
     assert event.properties == {"region": "us-east-1"}
 
@@ -623,7 +604,7 @@ async def test_publish_tool_call_event_sdk_tags_exempt_from_the_cap(monkeypatch)
         object(),
         data,
         resolved(
-            resolution=HandleResolution(sid("T"), "minted", "agt|x|1", "supplied")
+            resolution=HandleResolution("", "omitted", "agt|x|1", "supplied")
         ),
         "search",
         {},
@@ -637,7 +618,8 @@ async def test_publish_tool_call_event_sdk_tags_exempt_from_the_cap(monkeypatch)
 
     event = published[0]
     sdk_tags = {
-        "agentcat_session_id_source": "minted",
+        "agentcat_session_id_source": "omitted",
+        "agentcat_session_version": "2",
         "agentcat_agent_id": "agt|x|1",
         "agentcat_agent_id_source": "supplied",
         "agentcat_protocol_version": "2026-07-28",
@@ -645,7 +627,7 @@ async def test_publish_tool_call_event_sdk_tags_exempt_from_the_cap(monkeypatch)
     }
     assert all(event.tags[key] == value for key, value in customer_tags.items())
     assert all(event.tags[key] == value for key, value in sdk_tags.items())
-    assert len(event.tags) == 55
+    assert len(event.tags) == 56
 
 
 # The customer callbacks receive the same (request, extra) they always have.

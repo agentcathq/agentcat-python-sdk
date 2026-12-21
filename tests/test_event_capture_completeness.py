@@ -73,9 +73,9 @@ class TestEventCaptureCompleteness:
         assert event.parameters is not None
         assert event.parameters.get("arguments") == {"text": "Test todo"}
 
-        # session_id now carries the task handle, minted on this first call.
-        assert event.session_id.startswith("ses_")
-        assert event.tags["agentcat_session_id_source"] == "minted"
+        # No session_id value was sent, so the backend assigns the session.
+        assert event.session_id is None
+        assert event.tags["agentcat_session_id_source"] == "omitted"
 
         # Verify event has its own ID
         assert event.id is not None

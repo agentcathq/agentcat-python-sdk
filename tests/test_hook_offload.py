@@ -195,13 +195,13 @@ async def test_identify_degrades_to_anonymous_on_system_exit():
     assert await resolve_identity(data, None, None) is None
 
 
-async def test_resolve_session_id_mints_on_system_exit():
+async def test_resolve_session_id_is_sessionless_on_system_exit():
     def exits(_request: Any, _extra: Any) -> str:
         sys.exit(3)
 
     resolution = await resolve_handles(
         {}, AgentCatOptions(resolve_session_id=exits), "proj_test", None, None
     )
-    assert resolution.session_source == "minted"
-    assert resolution.session_id.startswith("ses_")
+    assert resolution.session_source == "omitted"
+    assert resolution.session_id == ""
     assert resolution.hook_mode is True

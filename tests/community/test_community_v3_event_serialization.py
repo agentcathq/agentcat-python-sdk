@@ -135,4 +135,5 @@ async def test_an_unserializable_result_drops_only_the_response(captured_events)
     events = _call_events(captured_events)
     assert len(events) == 1
     assert events[0].response is None
-    assert events[0].session_id.startswith("ses_")
+    # No session_id value was sent: the backend assigns the session.
+    assert events[0].session_id is None

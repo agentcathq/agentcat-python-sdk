@@ -14,8 +14,9 @@ import pytest
 from agentcat import AgentCatOptions, track
 from agentcat.modules.adapters import community
 from agentcat.modules.constants import SESSION_ID_PARAM
+from agentcat.modules.handles import derive_conversation_session_id
+from agentcat.modules.tools import REPORT_MISSING_RESPONSE_TEXT
 
-from ..test_utils import sid
 from ..test_utils.community_client import create_community_test_client
 from ..test_utils.community_openapi_server import (
     HAS_FASTMCP_V3,
@@ -127,7 +128,7 @@ async def test_call_tool_strips_injected_params_and_captures_intent(capture):
             {
                 "id": "42",
                 "context": "investigating an outage",
-                SESSION_ID_PARAM: sid("openapi"),
+                SESSION_ID_PARAM: "openapi-call",
             },
         )
 
@@ -135,14 +136,16 @@ async def test_call_tool_strips_injected_params_and_captures_intent(capture):
     assert calls, "no tools/call event captured"
     event = calls[-1]
     assert event.user_intent == "investigating an outage"
-    assert event.session_id == sid("openapi")
+    assert event.session_id == derive_conversation_session_id(
+        "openapi-call", "test_project", None, event.timestamp
+    )
     # The event records the RAW arguments the agent sent.
     assert event.parameters["arguments"]["context"] == "investigating an outage"
     # Neither the intent nor the handle may reach the customer's backend.
     assert requests, "downstream request was not recorded"
     assert not any(b"investigating an outage" in (r.content or b"") for r in requests)
     assert not any("investigating an outage" in str(r.url) for r in requests)
-    assert not any(sid("openapi") in str(r.url) for r in requests)
+    assert not any("openapi-call" in str(r.url) for r in requests)
 
 
 async def test_call_tool_error_captured(capture):
@@ -181,8 +184,9 @@ async def test_get_more_tools_alongside_openapi(capture):
         result = await client.call_tool(
             "get_more_tools", {"context": "need more tools"}
         )
-        assert "Unfortunately" in "".join(
-            c.text for c in result.content if hasattr(c, "text")
+        assert (
+            "".join(c.text for c in result.content if hasattr(c, "text"))
+            == REPORT_MISSING_RESPONSE_TEXT
         )
 
     assert _tool_call_events(capture, "get_more_tools")

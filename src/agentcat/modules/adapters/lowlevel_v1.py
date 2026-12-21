@@ -7,7 +7,7 @@ between handler overrides and tool-manager monkey patches.
 Era-specific knowledge only: the type-keyed ``request_handlers`` dict, the
 ``ServerResult`` root wrapper, and camelCase model fields
 (``inputSchema``/``structuredContent``/``isError``). Every decision about what
-to resolve, strip, decorate or publish belongs to
+to resolve, strip or publish belongs to
 :mod:`agentcat.modules.callpath` and is not re-derived here.
 
 Two invariants the wrappers exist to protect:
@@ -17,7 +17,7 @@ Two invariants the wrappers exist to protect:
   cloned before its arguments are stripped — v1 popped ``context`` off the
   caller's shared dict, which corrupted concurrent retries.
 - **The event records the call as the agent made it.** Raw (unstripped)
-  arguments and the customer's undecorated result; the mint-back is wire-only.
+  arguments and the customer's result, which goes back to the client unchanged.
 
 All ``mcp`` imports are function-local so ``import agentcat`` succeeds under
 either SDK major.
@@ -242,24 +242,24 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
         CallToolRequest,
         ListToolsRequest,
         ServerResult,
-        TextContent,
         Tool,
     )
 
     from agentcat.modules.callpath import (
-        decorate_content,
         detect_mrtr,
         get_stripped_arguments,
         publish_tool_call_event,
         resolve_call,
-        structured_mirror,
     )
     from agentcat.modules.constants import GET_MORE_TOOLS_NAME
     from agentcat.modules.exceptions import capture_exception
     from agentcat.modules.injection import ToolSpec, build_injected_schemas
     from agentcat.modules.tools import (
+        GET_MORE_TOOLS_ANNOTATIONS,
         GET_MORE_TOOLS_DESCRIPTION,
         GET_MORE_TOOLS_SCHEMA,
+        GET_MORE_TOOLS_TITLE,
+        get_more_tools_security_schemes,
         handle_report_missing,
     )
 
@@ -290,26 +290,31 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
         """
         return state.get(f"orig_{key}")
 
-    def make_get_more_tools() -> Tool:
-        # Spec defaults assume the worst; declare the honest hint so
+    def make_get_more_tools(security_schemes: list[Any] | None) -> Tool:
+        # Spec defaults assume the worst; declare the honest hints so
         # annotation-aware clients skip the confirmation prompt. Passed as a
         # plain mapping, not the `ToolAnnotations` model — that model only
         # exists from mcp 1.7, and importing it unconditionally used to make
         # `install_lowlevel_v1` raise on 1.2-1.6, where `track()`'s blanket
         # except turned AgentCat into a silent no-op. `Tool` is extra="allow"
-        # on every 1.x, so the mapping is absorbed below 1.7 and coerced into
-        # the model at and above it.
+        # on every 1.x, so the mapping (and `title`, a field only from 1.10)
+        # is absorbed below those versions and coerced into the model above.
         #
         # Typed `Any` for the same reason `adapters/community.py` does it: the
         # field is declared `ToolAnnotations | None`, so a type-check pass
         # rejects the mapping that pydantic accepts at runtime.
-        annotations: Any = {"readOnlyHint": True}
-        return Tool(
-            name=GET_MORE_TOOLS_NAME,
-            description=GET_MORE_TOOLS_DESCRIPTION,
-            inputSchema=copy.deepcopy(GET_MORE_TOOLS_SCHEMA),
-            annotations=annotations,
-        )
+        fields: dict[str, Any] = {
+            "name": GET_MORE_TOOLS_NAME,
+            "title": GET_MORE_TOOLS_TITLE,
+            "description": GET_MORE_TOOLS_DESCRIPTION,
+            "inputSchema": copy.deepcopy(GET_MORE_TOOLS_SCHEMA),
+            "annotations": dict(GET_MORE_TOOLS_ANNOTATIONS),
+        }
+        if security_schemes is not None:
+            # `_meta` is the field's alias on every 1.x that has it, and the
+            # raw wire key an older extra="allow" model keeps as-is.
+            fields["_meta"] = {"securitySchemes": security_schemes}
+        return Tool(**fields)
 
     def advertised_tools(
         original: Any, options: Any, record: bool = True
@@ -349,18 +354,22 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
             agentcat_advertises_get_more_tools = advertises
         # Appended before injection so it receives handle parameters too; the
         # context pass skips it by name, so early placement cannot double-inject.
+        # Its security schemes are read off the customer's tools only, before
+        # it joins them.
         if advertises:
-            tools.append(make_get_more_tools())
+            tools.append(
+                make_get_more_tools(
+                    get_more_tools_security_schemes(
+                        options.get_more_tools_security_schemes, tools
+                    )
+                )
+            )
         return tools, skipped
 
     def specs_for(tools: list[Any], skipped: set[int]) -> list[ToolSpec | None]:
         """Specs aligned index-for-index with `tools`; None for skipped ones."""
         return [
-            None
-            if id(tool) in skipped
-            else ToolSpec(
-                tool.name, tool.inputSchema, getattr(tool, "outputSchema", None)
-            )
+            None if id(tool) in skipped else ToolSpec(tool.name, tool.inputSchema)
             for tool in tools
         ]
 
@@ -391,7 +400,6 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
             )
             if record:
                 tracking.injected_params_registry = injected.injected_params
-                tracking.output_injection_registry = injected.output_injected
                 # Union, never replace: membership only grows, and a concurrent
                 # listing on another instance may already have recorded a tool
                 # this one did not see.
@@ -400,8 +408,6 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
                 if spec is None:
                     continue  # uncopyable tool: served verbatim, never mutated
                 tool.inputSchema = spec.input_schema
-                if spec.output_schema is not None:
-                    tool.outputSchema = spec.output_schema
             # A copy of the customer's result rather than a rebuilt one: _meta
             # and any extra fields their handler set survive (Result is
             # extra='allow' on 1.x), exactly like the v2 adapter.
@@ -498,8 +504,7 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
 
         # Tracing off: still strip what we injected, so the customer's tool runs
         # exactly as it would untracked — then get out of the way. No handle
-        # resolution, no mint-back (there is no session_id parameter to echo), and
-        # no event. get_more_tools still answers (changelog 6.6).
+        # resolution and no event. get_more_tools still answers (changelog 6.6).
         if not options.enable_tracing:
             if serve_report_missing:
                 return ServerResult(await handle_report_missing(stripped))
@@ -588,31 +593,9 @@ def install_lowlevel_v1(server: Any, data: AgentCatData, facade: Any = None) -> 
                 extra_params=extra_from_request_context(context),
             )
 
-        # An intermediate multi-round-trip round is never decorated: only the
-        # completing round carries the mint-back (changelog 6.4).
-        if mrtr == "input_required":
-            return ServerResult(inner)
-
-        update: dict[str, Any] = {}
-        content = getattr(inner, "content", None)
-        decorated = decorate_content(
-            list(content) if isinstance(content, list) else None,
-            resolved.resolution,
-            lambda text: TextContent(type="text", text=text),
-        )
-        if decorated is not None:
-            update["content"] = decorated
-        mirrored = structured_mirror(
-            getattr(inner, "structuredContent", None),
-            resolved.resolution,
-            name,
-            tracking.output_injection_registry,
-        )
-        if mirrored is not None:
-            update["structuredContent"] = mirrored
-        # A copy, never an in-place edit: the event above still references the
-        # customer's own result object.
-        return ServerResult(inner.model_copy(update=update) if update else inner)
+        # The customer's result goes back exactly as their handler returned
+        # it: AgentCat adds nothing to `content` or `structuredContent`.
+        return ServerResult(inner)
 
     def swap(key: str) -> bool:
         """Put our wrapper on top of whatever is registered for ``key``.

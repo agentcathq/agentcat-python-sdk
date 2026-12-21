@@ -28,6 +28,7 @@ from .types import (
     RedactEventFunction,
     RedactionFunction,
     ResolveSessionIdFunction,
+    ToolSecurityScheme,
     UnredactedEvent,
     UserIdentity,
 )
@@ -457,4 +458,6 @@ __all__ = [
     "EventTagsFunction",
     "EventPropertiesFunction",
     "ResolveSessionIdFunction",
+    # Type for the get_more_tools_security_schemes option
+    "ToolSecurityScheme",
 ]

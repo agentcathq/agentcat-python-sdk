@@ -7,8 +7,8 @@ receives the `session_id` handle, so the injected property order is
 `context` stays REQUIRED, as it was in 1.x. Nothing server-side rejects a call
 that omits it — a schema-validating client refusing to send one is the whole
 enforcement mechanism, and without it agents quietly stop supplying intent.
-`session_id` is required the same way, with `start` as its explicit first-call
-value; an absent value still mints, so a stale schema never errors.
+`session_id` is required the same way; a call without it is still served and
+publishes without a session, so a stale schema never errors.
 """
 
 import time
@@ -53,8 +53,7 @@ class TestToolContext:
             # Required, as in 1.x: a strict client refusing to send a call
             # without it is the only thing that makes agents supply intent.
             assert "context" in tool.inputSchema["required"]
-            # ...and so is session_id, whose copy names start as the value
-            # that asks to be minted one.
+            # ...and so is session_id, which carries the conversation value.
             assert "session_id" in tool.inputSchema["required"]
 
     @pytest.mark.asyncio
@@ -255,9 +254,7 @@ class TestToolContext:
             result = await client.call_tool(
                 "tool_with_context", {"context": "mine", "data": "d"}
             )
-        # content[0] is AgentCat's task mint-back, which every v2 result
-        # carries in front; the tool's own output follows it.
-        assert "Original context: mine" in result.content[1].text
+        assert "Original context: mine" in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_schema_with_allof_anyof_oneof(self):
@@ -324,7 +321,7 @@ class TestToolContext:
                 },
             )
 
-        assert "Added todo" in result.content[1].text
+        assert "Added todo" in result.content[0].text
 
     @pytest.mark.asyncio
     async def test_tool_call_without_context_still_succeeds(self):
@@ -335,7 +332,7 @@ class TestToolContext:
         async with create_test_client(server) as client:
             result = await client.call_tool("add_todo", {"text": "Test todo item"})
 
-        assert "Added todo" in result.content[1].text
+        assert "Added todo" in result.content[0].text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -364,7 +361,7 @@ class TestToolContext:
             )
 
         assert result.isError is False
-        assert "Added todo" in result.content[1].text
+        assert "Added todo" in result.content[0].text
         assert delivered_arguments_for(server, "add_todo") == [{"text": "Test todo"}]
 
     @pytest.mark.asyncio
@@ -384,13 +381,13 @@ class TestToolContext:
             list_result = await client.call_tool(
                 "list_todos", {"context": "Listing all todos to verify they were added"}
             )
-            assert "First todo" in list_result.content[1].text
-            assert "Second todo" in list_result.content[1].text
+            assert "First todo" in list_result.content[0].text
+            assert "Second todo" in list_result.content[0].text
 
             complete_result = await client.call_tool(
                 "complete_todo", {"id": 1, "context": "Completing the first todo"}
             )
-            assert "Completed todo" in complete_result.content[1].text
+            assert "Completed todo" in complete_result.content[0].text
 
     @pytest.mark.asyncio
     async def test_context_not_passed_to_original_handler(self):
@@ -410,7 +407,7 @@ class TestToolContext:
             )
 
         assert result.isError is False
-        assert "Added todo" in result.content[1].text
+        assert "Added todo" in result.content[0].text
         assert delivered_arguments_for(server, "add_todo") == [{"text": "test data"}]
 
     @pytest.mark.asyncio
@@ -582,7 +579,7 @@ class TestToolContext:
                     "context": "Adding todo to test custom context description feature",
                 },
             )
-            assert "Added todo" in result.content[1].text
+            assert "Added todo" in result.content[0].text
 
 
 class TestGetMoreToolsContextSchema:

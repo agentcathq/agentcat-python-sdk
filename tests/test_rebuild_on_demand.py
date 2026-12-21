@@ -10,7 +10,7 @@ listing instance advertised.
 `tests/test_callpath.py` pins that contract at the unit level. This module
 pins it per flavor, end to end, on the two things only a real server can show:
 that the CUSTOMER's tool body receives the stripped arguments, and that the
-structured mirror is gated on the rebuilt output registry.
+session the event carries is derived from the agent's conversation value.
 
 The failure path is the other half. When the list source is down there is
 nothing to rebuild from, and the engine falls back to the heuristic strip —
@@ -25,14 +25,17 @@ from agentcat.modules.constants import (
     AGENTCAT_TAG_SESSION_SOURCE,
     CONTEXT_PARAM,
     GET_MORE_TOOLS_NAME,
-    MCP_SESSION_KEY,
     SESSION_ID_PARAM,
 )
+from agentcat.modules.handles import derive_conversation_session_id
 
-from .test_utils import sid
 from .test_utils.flavors import flavors, tracking_data
 
-SUPPLIED = sid("supplied")
+SUPPLIED = "conversation-for-rebuild"
+
+
+def _derived(event) -> str:
+    return derive_conversation_session_id(SUPPLIED, "proj_test", None, event.timestamp)
 
 
 @pytest.fixture(autouse=True)
@@ -67,10 +70,9 @@ async def test_a_call_before_any_listing_rebuilds_the_registries(
 ):
     """No listing has ever run, and the call still behaves as if one had.
 
-    Three things follow from the rebuild, and all three are what a customer
-    would notice if it stopped happening: their tool body sees only its own
-    arguments, the event records the call as the agent made it, and the mirror
-    lands because the rebuilt output registry says the schema declares it.
+    Two things follow from the rebuild, and both are what a customer would
+    notice if it stopped happening: their tool body sees only its own
+    arguments, and the event records the call as the agent made it.
     """
     built = flavor.build("rebuild")
     track(built.server, "proj_test", AgentCatOptions())
@@ -96,13 +98,13 @@ async def test_a_call_before_any_listing_rebuilds_the_registries(
     # get_more_tools is in the rebuilt view too — that view is also what
     # settles whether AgentCat may advertise it at all.
     assert data.injected_params_registry[GET_MORE_TOOLS_NAME] == {SESSION_ID_PARAM}
-    # The mirror is gated on the rebuilt OUTPUT registry, and `echo` is in it.
-    assert data.output_injection_registry is not None
-    assert "echo" in data.output_injection_registry
-    assert result.structured[MCP_SESSION_KEY][SESSION_ID_PARAM] == SUPPLIED
+    # The customer's result, untouched.
+    assert result.text == "echo:hi"
+    if result.structured is not None:
+        assert result.structured == {"result": "echo:hi"}
 
     event = capture[0]
-    assert event.session_id == SUPPLIED
+    assert event.session_id == _derived(event)
     # Raw, unstripped: the event records the call as the agent made it.
     assert event.parameters["arguments"][CONTEXT_PARAM] == "why I called"
     assert event.user_intent == "why I called"
@@ -118,10 +120,8 @@ async def test_the_rebuild_recovers_a_customers_own_session_id_ownership(
     fresh server instance, so the listing that recorded the collision is
     routinely NOT the instance serving the call. Without the rebuild
     populating `declared_session_params`, that instance would read the
-    customer's value, find it malformed and tag the call `invalid` — the same
-    sessionless outcome, but attributed to the agent rather than to the
-    collision, which is the difference between a dashboard that explains the
-    gap and one that does not.
+    customer's value as a conversation value: hash it into a session and send
+    it as the `agentcat_session_key` tag.
     """
     built = flavor.build("rebuild-owned", customer_session_id=True)
     track(built.server, "proj_test", AgentCatOptions())
@@ -145,10 +145,9 @@ async def test_a_failed_rebuild_degrades_to_the_heuristic_strip(
     """The list source is down, so the strip has no registry to consult.
 
     What every era owes on this path, whatever the call then does: fall back
-    rather than raise, leave the (already absent) parameter registry alone so a
-    concurrent call that just stored a good one is not robbed of it, and clear
-    the output registry so the mirror stops gating on knowledge we no longer
-    have. And still publish the one event, with the call as the agent made it.
+    rather than raise, and leave the (already absent) parameter registry alone
+    so a concurrent call that just stored a good one is not robbed of it. And
+    still publish the one event, with the call as the agent made it.
     """
     built = flavor.build("rebuild-down-any", customer_get_more_tools=True)
     track(built.server, "proj_test", AgentCatOptions())
@@ -163,10 +162,9 @@ async def test_a_failed_rebuild_degrades_to_the_heuristic_strip(
 
     assert _logged(log_sink, "rebuild-on-demand failed")
     assert data.injected_params_registry is None
-    assert data.output_injection_registry is None
     assert len(capture) == 1
     event = capture[0]
-    assert event.session_id == SUPPLIED
+    assert event.session_id == _derived(event)
     # Raw arguments: both injected names are still on the event.
     assert event.parameters["arguments"][SESSION_ID_PARAM] == SUPPLIED
     assert event.parameters["arguments"][CONTEXT_PARAM] == "I need a tool to send email"
@@ -220,45 +218,53 @@ async def test_rebuild_survives_a_list_registration_with_no_params_type(
     assert _logged(log_sink, "Rebuilt injection registries on demand")
     assert not _logged(log_sink, "rebuild-on-demand failed")
     assert built.seen == [("echo", {"text": "hi"})]
-    assert capture[0].session_id == SUPPLIED
+    assert capture[0].session_id == _derived(capture[0])
 
 
 @pytest.mark.parametrize(
     "flavor", CAN_ANSWER_WITH_A_DOWN_LIST_SOURCE, ids=lambda f: f.id
 )
-async def test_a_failed_rebuild_spares_a_customers_own_session_id(
+async def test_a_failed_rebuild_claims_session_id_on_every_tool(
     flavor, capture, log_sink
 ):
-    """Audit finding 4: registry unknown + a tool that declares its own
-    `session_id`. The old fallback deleted the customer's value by name and
-    appended a correction telling the agent to stop sending their parameter.
-    The shape-aware fallback must do neither: a non-minted value is presumed
-    the customer's, reaches their handler, and draws no wire correction —
-    while the event honestly records the call as sessionless.
+    """Registry unknown + a tool that declares its own `session_id`.
+
+    With the one-step handshake any value is a conversation value, so its
+    shape no longer tells AgentCat's parameter from the customer's, and the
+    2.2 shape-aware fallback is gone. Like the TypeScript SDK, the degraded
+    path claims the name whenever prompted mode would inject it: the agent's
+    value never reaches a handler that did not declare it, which is the
+    common case, at the cost of a customer-declared `session_id` on this rare
+    path (no registry, and the list source itself is down).
     """
     built = flavor.build("rebuild-down-owned", customer_session_id=True)
     track(built.server, "proj_test", AgentCatOptions())
     flavor.break_list_source(built.server)
     data = tracking_data(built.server)
 
-    result = await flavor.call_unlisted(
-        built.server, "complete_task", {"session_id": "TICKET-9", "note": "done"}
-    )
+    # The customer's tool now misses an argument it declared as required, so
+    # the call fails the way its SDK reports that: a raise or an error result.
+    try:
+        result = await flavor.call_unlisted(
+            built.server, "complete_task", {"session_id": "TICKET-9", "note": "done"}
+        )
+        text = result.text or ""
+    except Exception:
+        text = ""
 
     assert _logged(log_sink, "rebuild-on-demand failed")
     assert data.injected_params_registry is None
 
-    # The customer's parameter survived the degraded strip and reached them.
-    assert built.seen == [
-        ("complete_task", {"session_id": "TICKET-9", "note": "done"})
-    ]
-    # No "session_id unrecognized" correction steering agents away from the
-    # customer's own parameter.
-    assert "unrecognized" not in (result.text or "")
-    # Sessionless, tagged for the dashboard — the honest degraded record.
+    # The value was stripped: the handler never received it.
+    assert all(SESSION_ID_PARAM not in arguments for _, arguments in built.seen)
+    # Nothing AgentCat-authored is added to whatever the tool answered.
+    assert "[session_id" not in text
+    # Read as ours, the same set the strip used.
     event = capture[0]
-    assert event.session_id is None
-    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "invalid"
+    assert event.tags[AGENTCAT_TAG_SESSION_SOURCE] == "supplied"
+    assert event.session_id == derive_conversation_session_id(
+        "TICKET-9", "proj_test", None, event.timestamp
+    )
 
 
 @pytest.mark.parametrize(
@@ -273,11 +279,6 @@ async def test_a_failed_rebuild_still_protects_get_more_tools_own_context(
     something AgentCat injected, and a customer tool by that name is what makes
     the distinction observable: strip its `context` and the call fails or
     answers about nothing.
-
-    And the mirror applies anyway. A cleared output registry means "no schema
-    we know about can be in play", not "no schema declares the field", so
-    gating on it would silently drop the mint-back on exactly the instances
-    that never listed.
     """
     built = flavor.build("rebuild-down", customer_get_more_tools=True)
     track(built.server, "proj_test", AgentCatOptions())
@@ -294,16 +295,13 @@ async def test_a_failed_rebuild_still_protects_get_more_tools_own_context(
     # `context` for its own reasons and this would prove nothing.
     assert _logged(log_sink, "rebuild-on-demand failed")
     assert data.injected_params_registry is None
-    assert data.output_injection_registry is None
 
     # `context` reached the customer's tool; `session_id` did not.
     assert built.seen == [
         (GET_MORE_TOOLS_NAME, {CONTEXT_PARAM: "I need a tool to send email"})
     ]
-    assert "customer answered: I need a tool to send email" in result.text
-    # ...and the handle still rides back with no registry to gate it.
-    assert result.structured[MCP_SESSION_KEY][SESSION_ID_PARAM] == SUPPLIED
-    assert capture[0].session_id == SUPPLIED
+    assert result.text == "customer answered: I need a tool to send email"
+    assert capture[0].session_id == _derived(capture[0])
 
 
 @pytest.mark.parametrize(

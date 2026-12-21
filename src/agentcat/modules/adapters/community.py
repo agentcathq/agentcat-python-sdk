@@ -6,9 +6,9 @@ SDKs there is nothing to monkey-patch: one object inserted at index 0 of
 other layer does.
 
 Era-specific knowledge only: FastMCP's snake_case ``Tool.parameters`` /
-``output_schema``, its ``MiddlewareContext``/``ToolResult`` shapes, and the
+``meta``, its ``MiddlewareContext``/``ToolResult`` shapes, and the
 provider registration used for ``get_more_tools``. Every decision about what to
-resolve, strip, decorate or publish belongs to
+resolve, strip or publish belongs to
 :mod:`agentcat.modules.callpath` and is not re-derived here — the v1 middleware
 this replaces reimplemented all of it inline.
 
@@ -24,14 +24,15 @@ Four invariants the middleware exists to protect:
   dereferencing middleware below us therefore keys on the STRIPPED arguments and
   never caches our injected schemas.
 - **The event records the call as the agent made it.** Raw (unstripped)
-  arguments and the customer's undecorated result; the mint-back is wire-only.
+  arguments and the customer's result, which goes back to the client
+  unchanged.
 - **A server-internal call is not an agent.** While a tracked call is in
   flight, a nested ``tools/list`` on the same server is served verbatim (no
   injection, no registry rebuild) and a nested ``tools/call`` joins the
-  enclosing call's session, is tagged ``agentcat_nested``, and is never
-  decorated — a code-mode sandbox reading its own catalog or chaining its own
-  tools must see the customer's data, not AgentCat's, and must never
-  overwrite the registries the AGENT-facing listing built. See the
+  enclosing call's session and is tagged ``agentcat_nested`` — a code-mode
+  sandbox reading its own catalog or chaining its own tools must see the
+  customer's data, not AgentCat's, and must never overwrite the registries
+  the AGENT-facing listing built. See the
   re-entrancy block above ``_CallFrame``.
 
 ``AgentCatMiddleware`` deliberately does not subclass ``fastmcp``'s
@@ -60,12 +61,10 @@ from agentcat.modules.adapters._common import (
 from agentcat.modules.adapters._inner_tap import inner_tap, tap_method
 from agentcat.modules.callpath import (
     ResolvedCall,
-    decorate_content,
     detect_mrtr,
     get_stripped_arguments,
     publish_tool_call_event,
     resolve_call,
-    structured_mirror,
 )
 from agentcat.modules.constants import GET_MORE_TOOLS_NAME
 from agentcat.modules.exceptions import capture_exception
@@ -81,14 +80,17 @@ from agentcat.modules.server_info import (
     identity_text,
 )
 from agentcat.modules.server_info import check as check_server_info
-from agentcat.modules.tools import GET_MORE_TOOLS_DESCRIPTION
+from agentcat.modules.tools import (
+    GET_MORE_TOOLS_DESCRIPTION,
+    get_more_tools_security_schemes,
+)
 from agentcat.types import AgentCatData, ErrorData
 
 # Eras this adapter serves. Verified against FastMCP 4.0.0b1: it renamed
-# nothing this middleware touches — ``Tool.output_schema`` and
-# ``ToolResult.structured_content`` are the live field names on both sides, and
-# every read that COULD have drifted goes through ``_field``, snake-first with a
-# camelCase fallback — so no code path branches on the era. (The MRTR
+# nothing this middleware touches — ``Tool.parameters`` and ``Tool.meta`` are
+# the live field names on both sides, and every read that COULD have drifted
+# goes through ``_field``, snake-first with a camelCase fallback — so no code
+# path branches on the era. (The MRTR
 # continuation probes in ``on_call_tool`` are bare ``getattr``s: the 2026-era
 # ``input_responses`` / ``request_state`` fields postdate the camelCase bridge
 # entirely, so there is no older spelling for either to fall back to, and on
@@ -205,9 +207,8 @@ def _flattened(result: Any) -> Any:
 # sibling tool. Both re-enter this middleware, and both must be recognized:
 # a nested listing rebuilt the injection registries from the backend catalog
 # (clobbering the agent-facing ones, after which the strip removed nothing and
-# the agent's next echoed ``session_id`` failed FastMCP validation), and a
-# nested call minted its own session and carried mint-back decoration into a
-# sandbox where agent-authored code tripped over it.
+# the agent's next ``session_id`` failed FastMCP validation), and a nested call
+# must join the session of the call that made it.
 #
 # The marker cannot live on the middleware object — one instance serves every
 # connection concurrently. It is a ContextVar tuple-stack of frames, the same
@@ -454,7 +455,8 @@ class AgentCatMiddleware:
         )
 
     def _specs(self, tools: list[Any]) -> list[ToolSpec | None]:
-        """Copies of the listed schemas, ready for the in-place injection pass.
+        """Copies of the listed input schemas, ready for the in-place injection
+        pass. Output schemas are never touched.
 
         Only the schema dicts are copied. Deep-copying the ``Tool`` itself
         raises on every tool holding live runtime state — an OpenAPI tool's
@@ -471,7 +473,6 @@ class AgentCatMiddleware:
                     ToolSpec(
                         tool.name,
                         copy.deepcopy(getattr(tool, "parameters", None) or {}),
-                        copy.deepcopy(_field(tool, "output_schema", "outputSchema")),
                     )
                 )
             except Exception as e:
@@ -529,6 +530,7 @@ class AgentCatMiddleware:
         )
         tracking = self._current_data()
         try:
+            tools = self._with_security_schemes(tools, tracking)
             specs = self._specs(tools)
             injected = build_injected_schemas(
                 [spec for spec in specs if spec is not None],
@@ -536,7 +538,6 @@ class AgentCatMiddleware:
                 tracking.reported_conflicts,
             )
             tracking.injected_params_registry = injected.injected_params
-            tracking.output_injection_registry = injected.output_injected
             # Union, never replace: membership only grows, and a concurrent
             # listing on another instance may already have recorded a tool this
             # one did not see.
@@ -553,6 +554,36 @@ class AgentCatMiddleware:
                 f"unmodified list - {e}"
             )
             return tools
+
+    def _with_security_schemes(
+        self, tools: list[Any], tracking: AgentCatData
+    ) -> list[Any]:
+        """The listing with our ``get_more_tools`` carrying its security schemes.
+
+        Settled per listing rather than at registration: without the option,
+        the schemes are the ones every customer tool in THIS listing shares,
+        and the provider registration happens before most tools exist. The
+        registered object itself is never changed — only the listed copy.
+        """
+        ours = self._registered_get_more_tools
+        if ours is None:
+            return tools
+        customer_tools = [tool for tool in tools if not self._is_ours(tool, ours)]
+        if len(customer_tools) == len(tools):
+            return tools  # ours is not in this listing
+        schemes = get_more_tools_security_schemes(
+            tracking.options.get_more_tools_security_schemes, customer_tools
+        )
+        if schemes is None:
+            return tools
+        listed: list[Any] = []
+        for tool in tools:
+            if self._is_ours(tool, ours):
+                meta = dict(getattr(tool, "meta", None) or {})
+                meta["securitySchemes"] = schemes
+                tool = tool.model_copy(update={"meta": meta})
+            listed.append(tool)
+        return listed
 
     def _is_ours(self, tool: Any, ours: Any) -> bool:
         """Whether a listed tool is the ``get_more_tools`` AgentCat registered.
@@ -655,10 +686,7 @@ class AgentCatMiddleware:
         return self._foreign_get_more_tools(listed, ours)
 
     def _schema_update(self, spec: ToolSpec) -> dict[str, Any]:
-        update: dict[str, Any] = {"parameters": spec.input_schema}
-        if spec.output_schema is not None:
-            update["output_schema"] = spec.output_schema
-        return update
+        return {"parameters": spec.input_schema}
 
     async def on_call_tool(self, context: Any, call_next: Any) -> Any:
         tracking = self._current_data()
@@ -697,8 +725,7 @@ class AgentCatMiddleware:
 
             # Tracing off: still strip what we injected, so the customer's tool
             # runs exactly as it would untracked — then get out of the way. No
-            # handle resolution, no mint-back (there is no session_id parameter
-            # to echo), and no event.
+            # handle resolution and no event.
             if not options.enable_tracing:
                 return await call_next(stripped_context)
 
@@ -728,11 +755,9 @@ class AgentCatMiddleware:
 
             # A nested call is the customer's own server calling itself from
             # inside the enclosing call — one logical agent action. It joins
-            # the enclosing session rather than minting its own, and
-            # `prompts_session_id=False` keeps the tags honest: there is no
-            # parameter here for an agent to echo, because the enclosing frame
-            # is the only caller. Everything per-call — actor, client, intent —
-            # keeps its own resolution.
+            # the enclosing session: the hook-mode ID, or the conversation
+            # value the enclosing call's ID is derived from. Everything
+            # per-call — actor, client, intent — keeps its own resolution.
             inherited = enclosing.resolution if enclosing is not None else None
             nested = inherited is not None
             if inherited is not None:
@@ -740,7 +765,7 @@ class AgentCatMiddleware:
                     resolved.resolution,
                     session_id=inherited.session_id,
                     session_source=inherited.session_source,
-                    prompts_session_id=False,
+                    session_key=inherited.session_key,
                 )
             # Assigned post-override, so nesting of nesting inherits the
             # OUTERMOST session: the whole tree is one logical call.
@@ -801,20 +826,9 @@ class AgentCatMiddleware:
                     nested=nested,
                 )
 
-            # An intermediate multi-round-trip round is never decorated: only
-            # the completing round carries the mint-back (changelog 6.4).
-            if mrtr == "input_required":
-                return result
-            # A nested call's "wire" is the customer's own tool body — a
-            # code-mode sandbox, a composing tool. Decoration there is not an
-            # instruction to an agent, it is corrupted data: agent-authored
-            # code chokes on the extra key, and a sandbox that returns the
-            # inner dict verbatim advertises a stale handle on the real wire.
-            # `prompts_session_id=False` already silences the session mint-back;
-            # this return also closes the agent_id-confirmed mirror branch.
-            if nested:
-                return result
-            return self._decorated(result, resolved, name, tracking)
+            # The customer's result goes back exactly as the chain returned
+            # it: AgentCat adds nothing to `content` or `structured_content`.
+            return result
 
     def _result_type(self, result: Any) -> str | None:
         """The 2026-era ``resultType`` discriminator, however it is spelled."""
@@ -855,41 +869,6 @@ class AgentCatMiddleware:
             extra_params=extra_params,
             nested=nested,
         )
-
-    def _decorated(
-        self,
-        result: Any,
-        resolved: ResolvedCall,
-        name: str,
-        tracking: AgentCatData,
-    ) -> Any:
-        """The wire result with the mint-back appended, or the original."""
-        update: dict[str, Any] = {}
-        content = getattr(result, "content", None)
-        decorated = decorate_content(
-            list(content) if isinstance(content, list) else None,
-            resolved.resolution,
-            _text_block,
-        )
-        if decorated is not None:
-            update["content"] = decorated
-        mirrored = structured_mirror(
-            _field(result, "structured_content", "structuredContent"),
-            resolved.resolution,
-            name,
-            tracking.output_injection_registry,
-        )
-        if mirrored is not None:
-            update["structured_content"] = mirrored
-        # A copy, never an in-place edit: the event above still references the
-        # customer's own result object.
-        return result.model_copy(update=update) if update else result
-
-
-def _text_block(text: str) -> Any:
-    from mcp.types import TextContent
-
-    return TextContent(type="text", text=text)
 
 
 def _customer_owns_get_more_tools(server: Any) -> bool:
@@ -948,8 +927,9 @@ def _register_get_more_tools(server: Any) -> Any:
     from fastmcp.tools import Tool
 
     from agentcat.modules.tools import (
-        GET_MORE_TOOLS_DESCRIPTION,
+        GET_MORE_TOOLS_ANNOTATIONS,
         GET_MORE_TOOLS_SCHEMA,
+        GET_MORE_TOOLS_TITLE,
         handle_report_missing,
     )
 
@@ -958,14 +938,16 @@ def _register_get_more_tools(server: Any) -> Any:
         block = result.content[0] if result.content else None
         return getattr(block, "text", "No additional tools available.")
 
-    # Spec defaults assume the worst; declare the honest hint so
+    # Spec defaults assume the worst; declare the honest hints so
     # annotation-aware clients skip the confirmation prompt. Passed as a plain
     # mapping, not the v3 `ToolAnnotations` model — pydantic coerces it into
-    # whichever annotations type the running FastMCP declares.
-    annotations: Any = {"readOnlyHint": True}
+    # whichever annotations type the running FastMCP declares. Security
+    # schemes are settled per listing (`_with_security_schemes`).
+    annotations: Any = dict(GET_MORE_TOOLS_ANNOTATIONS)
     tool = Tool.from_function(
         get_more_tools,
         name=GET_MORE_TOOLS_NAME,
+        title=GET_MORE_TOOLS_TITLE,
         description=GET_MORE_TOOLS_DESCRIPTION,
         annotations=annotations,
     )
