@@ -200,6 +200,54 @@ agentcat.track(
 
 Learn more about our free and open source [telemetry integrations](https://docs.agentcat.com/telemetry/integrations).
 
+### Prometheus
+
+Install the optional client with `pip install 'agentcat[prometheus]'`. To
+collect metrics locally without an AgentCat project, pass your MCP server to:
+
+```python
+import agentcat
+
+agentcat.track(
+    server,
+    None,
+    agentcat.AgentCatOptions(
+        exporters={
+            "local": {
+                "type": "prometheus",
+                "port": 9090,
+                "path": "/metrics",
+                "prefix": "agentcat_",
+                "max_tools": 100,
+            }
+        }
+    ),
+)
+```
+
+The example shows the defaults. Use a free port (for example 9464 if
+Prometheus already runs on 9090). Call a tool, then run
+`curl http://127.0.0.1:9090/metrics` on the same machine. Configure a local
+Prometheus scrape target of `127.0.0.1:9090` with the same metrics path.
+The listener binds only to IPv4 loopback, without authentication.
+
+- `agentcat_events_total` counts exported events.
+- `agentcat_event_duration_seconds` is a histogram of recorded durations,
+  converted from milliseconds. Missing durations do not contribute samples.
+
+Labels are `event_type`, `tool_name` and `is_error`. Custom events leave
+the tool name empty. The first 100 distinct tool names containing only
+letters, digits, underscores, dots or hyphens (1–128 ASCII characters)
+get individual labels. Other names share `__other__`. Set `max_tools` to
+zero to aggregate all named tools. Never put secrets in tool names.
+Arguments, user IDs, session IDs and error messages are not labels.
+
+Metrics are in memory per process. Calling `track()` again with the same
+exporter settings preserves counters. Changing the settings starts a fresh
+registry. If the client is missing or the port is busy, the SDK logs the
+initialization failure and continues without that exporter.
+
+
 ### Internal diagnostics
 
 To help us catch and fix broken installs, the SDK sends AgentCat a small, anonymized
