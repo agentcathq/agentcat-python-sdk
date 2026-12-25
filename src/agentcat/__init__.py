@@ -141,10 +141,9 @@ def _apply_tracking(
     )
 
     if options.exporters:
-        from agentcat.modules.event_queue import set_telemetry_manager
-        from agentcat.modules.telemetry import TelemetryManager
+        from agentcat.modules.event_queue import configure_telemetry
 
-        set_telemetry_manager(TelemetryManager(options.exporters))
+        configure_telemetry(options.exporters)
         write_to_log(f"Telemetry initialized with {len(options.exporters)} exporter(s)")
 
     # Server identity is captured once, here: it is static for the life of the

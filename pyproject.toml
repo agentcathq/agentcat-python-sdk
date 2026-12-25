@@ -34,11 +34,15 @@ community = [
     "fastmcp>=3.0.0,<5",
 ]
 dev = [
+    "prometheus-client>=0.20,<1",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "mypy>=1.0.0",
     "ruff>=0.1.0",
     "freezegun>=1.2.0",
+]
+prometheus = [
+    "prometheus-client>=0.20,<1",
 ]
 
 [build-system]
@@ -128,6 +132,7 @@ known-first-party = ["agentcat"]
 [dependency-groups]
 dev = [
     "freezegun>=1.5.2",
+    "prometheus-client>=0.20,<1",
     "pytest-asyncio>=1.0.0",
     "pytest-cov>=6.1.1",
 ]

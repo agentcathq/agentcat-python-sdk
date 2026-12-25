@@ -1,11 +1,13 @@
 """Telemetry manager for exporting events to observability platforms."""
 
-from typing import Dict, Optional
+from typing import cast
+
 from ..types import (
+    DatadogExporterConfig,
     Event,
     ExporterConfig,
     OTLPExporterConfig,
-    DatadogExporterConfig,
+    PrometheusExporterConfig,
     SentryExporterConfig,
 )
 from .exporters import Exporter
@@ -22,7 +24,10 @@ class TelemetryManager:
         Args:
             exporter_configs: Dictionary of exporter configurations
         """
-        self.exporters: Dict[str, Exporter] = {}
+        self.configs = {
+            name: config.copy() for name, config in exporter_configs.items()
+        }
+        self.exporters: dict[str, Exporter] = {}
         self._initialize_exporters(exporter_configs)
 
     def _initialize_exporters(self, configs: dict[str, ExporterConfig]) -> None:
@@ -33,12 +38,13 @@ class TelemetryManager:
                 if exporter:
                     self.exporters[name] = exporter
                     write_to_log(
-                        f"Initialized telemetry exporter: {name} (type: {config['type']})"
+                        f"Initialized telemetry exporter: {name} "
+                        f"(type: {config['type']})"
                     )
             except Exception as e:
                 write_to_log(f"Failed to initialize exporter {name}: {e}")
 
-    def _create_exporter(self, name: str, config: ExporterConfig) -> Optional[Exporter]:
+    def _create_exporter(self, name: str, config: ExporterConfig) -> Exporter | None:
         """
         Factory method to create appropriate exporter based on type.
 
@@ -51,18 +57,22 @@ class TelemetryManager:
         """
         exporter_type = config.get("type")
 
+        if exporter_type == "prometheus":
+            from .exporters.prometheus import PrometheusExporter
+
+            return PrometheusExporter(cast(PrometheusExporterConfig, config))
         if exporter_type == "otlp":
             from .exporters.otlp import OTLPExporter
 
-            return OTLPExporter(config)
+            return OTLPExporter(cast(OTLPExporterConfig, config))
         elif exporter_type == "datadog":
             from .exporters.datadog import DatadogExporter
 
-            return DatadogExporter(config)
+            return DatadogExporter(cast(DatadogExporterConfig, config))
         elif exporter_type == "sentry":
             from .exporters.sentry import SentryExporter
 
-            return SentryExporter(config)
+            return SentryExporter(cast(SentryExporterConfig, config))
         else:
             write_to_log(f"Unknown exporter type: {exporter_type}")
             return None
@@ -103,6 +113,10 @@ class TelemetryManager:
 
     def destroy(self) -> None:
         """Clean up any resources used by exporters."""
-        # Currently no cleanup needed, but this is here for future use
-        # (e.g., if we add connection pooling or background threads)
-        pass
+        for name, exporter in self.exporters.items():
+            close = getattr(exporter, "destroy", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    write_to_log(f"Failed to stop telemetry exporter {name}")

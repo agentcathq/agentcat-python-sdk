@@ -200,8 +200,23 @@ class SentryExporterConfig(TypedDict):
     enable_tracing: Optional[bool]  # Optional, defaults to True
 
 
+class PrometheusExporterConfig(TypedDict):
+    """Expose bounded metrics on a local HTTP listener."""
+
+    type: Literal["prometheus"]
+    port: NotRequired[int]
+    path: NotRequired[str]
+    prefix: NotRequired[str]
+    max_tools: NotRequired[int]
+
+
 # Union type for all exporter configurations
-ExporterConfig = Union[OTLPExporterConfig, DatadogExporterConfig, SentryExporterConfig]
+ExporterConfig = Union[
+    OTLPExporterConfig,
+    DatadogExporterConfig,
+    SentryExporterConfig,
+    PrometheusExporterConfig,
+]
 
 
 class ToolSecurityScheme(TypedDict, total=False):

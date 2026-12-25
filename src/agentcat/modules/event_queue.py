@@ -32,7 +32,7 @@ from agentcat_api import (
 )
 from agentcat.modules.constants import AGENTCAT_API_URL, EVENT_ID_PREFIX
 
-from ..types import Event, UnredactedEvent
+from ..types import Event, ExporterConfig, UnredactedEvent
 from ..utils import generate_prefixed_ksuid, get_agentcat_version
 from .internal import get_server_tracking_data
 from .logging import write_to_log
@@ -350,9 +350,7 @@ class EventQueue:
             )
         except Exception as error:
             if self._shutdown_event.is_set():
-                write_to_log(
-                    f"Dropping event {event.id} retry due to shutdown"
-                )
+                write_to_log(f"Dropping event {event.id} retry due to shutdown")
                 return
             write_to_log(
                 f"Failed to send event {event.id}, retrying... [Error: {error}]"
@@ -361,9 +359,7 @@ class EventQueue:
                 # Exponential backoff: 1s, 2s, 4s
                 # Use shutdown_event.wait so backoff is interruptible
                 if self._shutdown_event.wait(timeout=2**retries):
-                    write_to_log(
-                        f"Dropping event {event.id} retry due to shutdown"
-                    )
+                    write_to_log(f"Dropping event {event.id} retry due to shutdown")
                     return
                 self._send_event(event, retries + 1)
             else:
@@ -414,9 +410,7 @@ class EventQueue:
         self._stop_workers()
 
         remaining = sum(
-            1
-            for item in list(self.queue.queue)
-            if not isinstance(item, (_Stop, _Job))
+            1 for item in list(self.queue.queue) if not isinstance(item, (_Stop, _Job))
         )
         if remaining > 0:
             write_to_log(f"Event queue destroyed with {remaining} events unprocessed.")
@@ -435,6 +429,26 @@ class EventQueue:
 _telemetry_manager: Optional["TelemetryManager"] = None
 
 
+_telemetry_lock = threading.Lock()
+
+
+def configure_telemetry(configs: dict[str, ExporterConfig]) -> None:
+    """Reuse listeners and counters when track() installs the same exporters."""
+    from .telemetry import TelemetryManager
+
+    with _telemetry_lock:
+        current = _telemetry_manager
+        if (
+            current is not None
+            and current.configs == configs
+            and (current.get_exporter_count() == len(configs))
+        ):
+            return
+        # Release the previous listener before binding the same port again.
+        set_telemetry_manager(None)
+        set_telemetry_manager(TelemetryManager(configs))
+
+
 def set_telemetry_manager(manager: Optional["TelemetryManager"]) -> None:
     """
     Set the global telemetry manager instance.
@@ -443,7 +457,10 @@ def set_telemetry_manager(manager: Optional["TelemetryManager"]) -> None:
         manager: TelemetryManager instance or None to disable telemetry
     """
     global _telemetry_manager
+    previous = _telemetry_manager
     _telemetry_manager = manager
+    if previous is not None and previous is not manager:
+        previous.destroy()
     if manager:
         write_to_log(
             f"Telemetry manager set with {manager.get_exporter_count()} exporter(s)"
